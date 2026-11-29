@@ -8,10 +8,16 @@ def joined(files, separator) {
 
 process SCATAC_CHROMAP {
     cpus 16
-    // The index (GET_CHROMAP_INDEX) is about 5 bytes per base; the barcode whitelist and per-cell
-    // duplicate removal need most of the memory, which grows with the library's fragments.
-    memory { oomMemoryOf(task, 16.GB + 4.B * meta.genome_length) }
-    time { retryTimeOf(task, 4.h) }
+    // The index (GET_CHROMAP_INDEX) is about 5 bytes per base; --low-mem's fixed 10 GiB output
+    // buffer, the barcode whitelist and per-cell duplicate removal need the rest. In the scATAC
+    // test sheet's runs, peak RSS was 16.3-18.9 GB for Arabidopsis (120 Mb) and 19.6-24.1 GB for
+    // Sorghum (730 Mb), with or without a whitelist: about 16 GB and 10 bytes per base at most.
+    // 16 CPUs on Perlmutter's shared QOS are charged as 29.5 GB anyway.
+    memory { oomMemoryOf(task, 22.GB + 10.B * meta.genome_length) }
+    // In the second of those runs, 26 libraries (8.7-122 GB of gzipped genomic reads) took at most
+    // 0.95 minutes per GB for Sorghum and 0.51 for Arabidopsis (62 minutes for 122 GB). Allow 15
+    // minutes plus 1.5 per GB.
+    time { retryTimeOf(task, 15.min + 1.5.min * ([r1, r2].flatten().sum { read -> read.size() } / 1e9)) }
     // Retry with twice the memory or time when an attempt ran out of it (modules/common/retry.nf).
     errorStrategy { retryErrorStrategy(task) }
     maxRetries 2

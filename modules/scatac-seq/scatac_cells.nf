@@ -3,8 +3,12 @@ include { oomMemoryOf ; retryTimeOf ; retryErrorStrategy } from '../common/retry
 
 process SCATAC_CELLS {
     cpus 2
-    memory { oomMemoryOf(task, 4.GB) }
-    time { retryTimeOf(task, 2.h) }
+    // awk holds a count per barcode. In two runs of samplesheets/scatac-reads-test.tsv on
+    // Perlmutter, 26 libraries (0.2-4.6 GB of fragments) peaked at 0.75 GB (multiome libraries
+    // mapped without a whitelist, keeping every barcode seen) and took at most 9 minutes, under 2
+    // per GB. Allow 2 GB, and 15 minutes plus 5 per GB.
+    memory { oomMemoryOf(task, 2.GB) }
+    time { retryTimeOf(task, 15.min + 5.min * (fragments.size() / 1e9)) }
     // Retry with twice the memory or time when an attempt ran out of it (modules/common/retry.nf).
     errorStrategy { retryErrorStrategy(task) }
     maxRetries 2

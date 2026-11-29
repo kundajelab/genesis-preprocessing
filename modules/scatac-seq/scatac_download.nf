@@ -1,11 +1,17 @@
 include { dotenv } from 'plugin/nf-dotenv'
+include { fragmentsTime } from '../common/download_support'
 
 process SCATAC_DOWNLOAD {
     // One library at a time, as DOWNLOAD does, to keep the load on the remote servers bounded.
     maxForks 1
+    // As DOWNLOAD_URLS: a transfer can end early or arrive corrupt (aria2c and the gzip check
+    // below catch it); fetch the library again rather than stop the whole run.
+    errorStrategy 'retry'
+    maxRetries 2
+    // aria2c, and bgzip decompressing to check the fragments.
     cpus 2
     memory '1 GB'
-    time '4h'
+    time { fragmentsTime(meta, task.attempt) }
     container "${dotenv('GENESIS_ALIGNMENT_IMAGE')}"
     tag "${meta.id}"
     input:

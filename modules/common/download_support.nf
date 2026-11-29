@@ -1,5 +1,6 @@
-// Functions shared by DOWNLOAD (download.nf), its processes DOWNLOAD_SRA and DOWNLOAD_URLS, and
-// DOWNLOAD_SCATAC_READS (modules/scatac-seq/download_scatac_reads.nf).
+// Functions shared by DOWNLOAD (download.nf), its processes DOWNLOAD_SRA and DOWNLOAD_URLS,
+// DOWNLOAD_SCATAC_READS (modules/scatac-seq/download_scatac_reads.nf) and SCATAC_DOWNLOAD
+// (modules/scatac-seq/scatac_download.nf).
 
 // The size in bytes the server reports for a URL (HTTP HEAD), or -1 if it reports none.
 def contentLength(url) {
@@ -21,11 +22,24 @@ def readUrls(meta) {
     meta.layout == 'PE' ? [meta.read1_url, meta.read2_url] : [meta.read1_url]
 }
 
-// The summed size of a sample's FASTQs as their servers report them, or -1 if any reports none.
-// Looked up here, on the manager, rather than passed in, so sizes change no task's cache key.
-def fastqBytes(meta) {
-    def sizes = readUrls(meta).collect { url -> contentLength(url) }
+// The summed size of URLs' files as their servers report them, or -1 if any reports none. Looked
+// up here, on the manager, rather than passed in, so sizes change no task's cache key.
+def urlBytes(urls) {
+    def sizes = urls.collect { url -> contentLength(url) }
     return sizes.any { size -> size < 0 } ? -1L : sizes.sum() as long
+}
+
+// The summed size of a sample's FASTQs as their servers report them, or -1 if any reports none.
+def fastqBytes(meta) {
+    urlBytes(readUrls(meta))
+}
+
+// Time to fetch BYTES (-1: unknown) from URLs: 30 minutes plus the files at 0.5 MB/s, below the
+// slowest rate seen from ENA (0.67 MB/s for a whole file), times the attempt. Where a server
+// reports no size, a generous 15 hours.
+def transferTime(bytes, attempt) {
+    def seconds = bytes < 0 ? 15L * 3600 : 1800L + ((bytes / 0.5e6) as long)
+    return "${seconds * attempt}s"
 }
 
 // Time to fetch and convert a sample's SRA run: 15 minutes plus 3 per GB of the run's FASTQs. It
@@ -38,13 +52,15 @@ def sraTime(meta) {
     return (seconds * 1000L).ms
 }
 
-// Time to fetch a sample's FASTQs from their URLs: 30 minutes plus the FASTQs at 0.5 MB/s, below
-// the slowest rate seen from ENA (0.67 MB/s for a whole file), times the attempt. Where a server
-// reports no size, a generous 15 hours.
+// Time to fetch a sample's FASTQs from their URLs (DOWNLOAD_URLS); see transferTime.
 def urlTime(meta, attempt) {
-    def bytes = fastqBytes(meta)
-    def seconds = bytes < 0 ? 15L * 3600 : 1800L + ((bytes / 0.5e6) as long)
-    return "${seconds * attempt}s"
+    transferTime(fastqBytes(meta), attempt)
+}
+
+// Time to fetch a scATAC library's fragments and cell list (SCATAC_DOWNLOAD); see transferTime.
+// Checking the fragments' gzip integrity afterwards takes minutes at most.
+def fragmentsTime(meta, attempt) {
+    transferTime(urlBytes([meta.fragments_url, meta.cells_url]), attempt)
 }
 
 // The SRA run whose reads a sample's URLs are, when they are ENA's FASTQs of one whole run:
