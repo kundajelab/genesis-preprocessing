@@ -288,15 +288,23 @@ def served_sheet(sheet: Path, folder: Path, base_url: str) -> str:
     """Serve a copy of sheet from folder, which serve() serves at base_url; return its URL.
 
     Nextflow reads the sheet itself, on the host, so the URL names the host's loopback even when
-    tasks reach the server through Docker's host.docker.internal.
+    tasks reach the server through Docker's host.docker.internal. The URL ends in the sheet's
+    folder and name, which name the run, so runs of either share one run folder.
     """
-    shutil.copyfile(sheet, folder / sheet.name)
-    return f"{base_url.replace('host.docker.internal', '127.0.0.1')}/{sheet.name}"
+    (folder / sheet.parent.name).mkdir(exist_ok=True)
+    shutil.copyfile(sheet, folder / sheet.parent.name / sheet.name)
+    url = base_url.replace("host.docker.internal", "127.0.0.1")
+    return f"{url}/{sheet.parent.name}/{sheet.name}"
+
+
+def run_folder(work: Path, sheet_name: str = "samples") -> Path:
+    """The run folder under work/published of work/SHEET_NAME.tsv: its folder and basename."""
+    return work / "published" / work.name / sheet_name
 
 
 def saved_sheets(work: Path) -> list[Path]:
     """The copies of the sample sheet that the runs launched in work saved beside their traces."""
-    return sorted((work / "published").glob("*/trace/samplesheet_*.tsv"))
+    return sorted((work / "published").glob("*/*/trace/samplesheet_*.tsv"))
 
 
 def create_fixture(work: Path, base_url: str, *, docker: bool) -> Path:
@@ -534,7 +542,7 @@ def check_outputs(work: Path, *, docker: bool) -> None:
         "CALL_PEAKS": 3,
         "QUANTIFY": 3,
     }, counts
-    reports = list((work / "published" / "samples" / "trace").glob("execution_report_*.html"))
+    reports = list((run_folder(work) / "trace").glob("execution_report_*.html"))
     assert len(reports) == 1, reports
     latest = subprocess.run(
         [str(ROOT / "scripts/get-latest-report.sh"), str(work / "published")],
@@ -544,7 +552,7 @@ def check_outputs(work: Path, *, docker: bool) -> None:
         timeout=10,
     ).stdout.strip()
     assert latest == str(reports[0]), latest
-    published = work / "published" / "samples" / "output"
+    published = run_folder(work) / "output"
     for path in published.rglob("*"):
         assert not path.name.endswith(
             (".fastq", ".fastq.gz", ".bam", ".bai", ".sam", ".bedGraph")
@@ -734,7 +742,7 @@ def check_resume(work: Path, sheet: Path, *, docker: bool) -> None:
     }
     fastqc_before = {
         path: hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in (work / "published").glob("samples/output/*/*/qc/fastqc/*")
+        for path in run_folder(work).glob("output/*/*/qc/fastqc/*")
     }
     assert len(fastqc_before) == 21
     assert run_pipeline(work, sheet, docker=docker, resume=True).returncode == 0
@@ -933,7 +941,7 @@ def check_peak_model_failure(work: Path, base_url: str) -> None:
         "COMPLETED"
     ], rows
     assert not any(row["name"].startswith("QUANTIFY") for row in rows), rows
-    published = case / "published" / "samples" / "output" / "Plant_SE" / "se_flat"
+    published = run_folder(case) / "output" / "Plant_SE" / "se_flat"
     reason = (published / "se_flat.failure-reason.txt").read_text()
     assert re.fullmatch(
         r"MACS3 needs at least 100 paired peaks at \+ and - strand to build the model, "
@@ -1080,13 +1088,13 @@ def check_persist_dir(work: Path, sheet: Path) -> None:
     case = launch_folder(work, "persist")
     persist = case / "persistent"
     assert run_pipeline(case, sheet, extra=["--persist_dir", str(persist)]).returncode == 0
-    published = persist / sheet.stem
+    published = persist / sheet.parent.name / sheet.stem
     for name in ("genesis-images.lock", "git-status.txt", "multiqc/multiqc_report.html"):
         assert (published / "output" / name).is_file(), name
     assert any((published / "output").glob("*/*/*.metadata.tsv")), "no per-sample output"
     assert list((published / "trace").glob("execution_report_*.html")), "no execution report"
-    run_folder = case / "published" / sheet.stem
-    assert not (run_folder / "output").exists() and not (run_folder / "trace").exists()
+    workspace_run = case / "published" / sheet.parent.name / sheet.stem
+    assert not (workspace_run / "output").exists() and not (workspace_run / "trace").exists()
     assert any((case / "work").iterdir()), "no work directory"
 
 

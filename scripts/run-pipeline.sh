@@ -35,8 +35,10 @@ ARGS:
         workspace may be purged; created if missing. Default from get-default-persist-dir.sh, by
         profile: \$CFS/PROJECT/\$USER/runs with nersc, \$OAK/\$USER/genesis/runs with sherlock,
         otherwise none
-    -n|--run-name: Name of the run folder in the workspace. Default: INPUT.tsv basename (of the
-        file or URL) without .tsv
+    -n|--run-name: Name of the run folder in the workspace, which may be FOLDER/NAME. Default:
+        INPUT.tsv's folder and basename (of the file or URL) without .tsv, e.g.
+        Sorghum_bicolor/dap-seq-curated, so alike-named sheets of different species get their
+        own folders
     --workflow: Workflow in workflows/ to run: dap-seq, atac-seq, scatac-seq, scatac-reads, rna-seq or tss-seq. Default: $workflow
 EOF
 }
@@ -126,8 +128,9 @@ if [[ -n "$persist_dir" ]]; then
     mkdir -p -- "$persist_dir"
     persist_args=(--persist_dir "$persist_dir")
 fi
+# The sheet is an absolute path or a URL by now, so it has a folder.
 if [[ -z $run_name ]]; then
-    run_name=$(basename -- "$sheet" .tsv)
+    run_name="$(basename -- "$(dirname -- "$sheet")")/$(basename -- "$sheet" .tsv)"
 fi
 
 if [[ ,$profile, == *,nersc,* ]]; then

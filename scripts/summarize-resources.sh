@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Summarize a run's resource use in PERSIST_RUN/resources.tsv, from its Nextflow trace files, its
-# tasks' work folders, Slurm accounting and du. Light enough for a login node.
+# Summarize a run's resource use in PERSIST_RUN/resources_TIMESTAMP.tsv, from its Nextflow trace
+# files, its tasks' work folders, Slurm accounting and du. Light enough for a login node.
 set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
@@ -8,7 +8,9 @@ function usage {
     cat << EOF
 Usage: $0 PERSIST_RUN [WORK_DIR]
 
-Write PERSIST_RUN/resources.tsv: one line per field, its name and value (%.3f) tab-separated:
+Write PERSIST_RUN/resources_TIMESTAMP.tsv, TIMESTAMP that of the latest trace file
+(execution_trace_TIMESTAMP.txt, e.g. 2026-11-30_10-05-03): one line per field, its name and value
+(%.3f) tab-separated:
     cpu-hours           Σ requested CPUs × realtime
     mem-gb-hours        Σ requested memory × realtime
     node-hours          Σ Slurm billing × elapsed / 256 (Perlmutter CPU node threads), over the
@@ -27,7 +29,8 @@ scripts/submit-pipeline.sh runs this when a run finishes; run it yourself after 
 
 PERSIST_RUN: the run's folder of published output and trace files (PERSIST_DIR/RUN_NAME).
 WORK_DIR: the run's Nextflow work folder. Default: WORKSPACE/RUN_NAME/work, WORKSPACE from
-    scripts/get-default-workspace.sh and RUN_NAME the basename of PERSIST_RUN.
+    scripts/get-default-workspace.sh and RUN_NAME the last two folders of PERSIST_RUN (e.g.
+    Sorghum_bicolor/dap-seq-curated), or its last alone if there is no such work folder.
 EOF
 }
 
@@ -40,8 +43,14 @@ if (($# < 1 || $# > 2)); then
     exit 2
 fi
 persist=$(cd -- "$1" && pwd)
-run_name=$(basename -- "$persist")
-work=${2:-$("$script_dir/get-default-workspace.sh")/$run_name/work}
+if (($# < 2)); then
+    workspace=$("$script_dir/get-default-workspace.sh")
+    name=$(basename -- "$persist")
+    work="$workspace/$(basename -- "$(dirname -- "$persist")")/$name/work"
+    [[ -d $work ]] || work="$workspace/$name/work"
+else
+    work=$2
+fi
 if [[ ! -d $work ]]; then
     printf 'No work folder %s; pass WORK_DIR\n' "$work" >&2
     exit 1
@@ -52,6 +61,9 @@ if [[ ! -e ${traces[0]} ]]; then
     printf 'No trace files in %s/trace\n' "$persist" >&2
     exit 1
 fi
+# The latest run's timestamp: the glob sorts them, and the timestamps sort by time.
+timestamp=${traces[${#traces[@]} - 1]##*/execution_trace_}
+summary="$persist/resources_${timestamp%.txt}.tsv"
 
 temporary=$(mktemp -d)
 trap 'rm -rf -- "$temporary"' EXIT
@@ -197,5 +209,5 @@ awk -F '\t' -v OFS='\t' -v node_hours="$node_hours" -v scratch_kb="$scratch_kb" 
         printf "avg-%%mem\t%s\n", (memory_weight ? sprintf("%.3f", memory_sum / memory_weight) : "nan")
     }
 ' "$temporary/paths.tsv" "$temporary/requests.tsv" "$temporary/tasks.tsv" > "$temporary/resources.tsv"
-mv -- "$temporary/resources.tsv" "$persist/resources.tsv"
-cat -- "$persist/resources.tsv"
+mv -- "$temporary/resources.tsv" "$summary"
+cat -- "$summary"

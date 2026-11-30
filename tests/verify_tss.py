@@ -25,8 +25,11 @@ from verify_pipeline import (
     executor_limits,
     in_parallel,
     launch_folder,
+    run_folder,
     run_logged,
+    saved_sheets,
     serve,
+    served_sheet,
     trace_rows,
 )
 
@@ -276,7 +279,7 @@ def check_trace(work: Path, libraries: int) -> None:
 
 def check_results(work: Path, expected: dict[str, Counter]) -> None:
     """Exact tags after trimming, G handling and UMI deduplication, clusters, and the QC table."""
-    output = work / "published" / "samples" / "output" / "Plant_synthetic"
+    output = run_folder(work) / "output" / "Plant_synthetic"
     for sample, tags in expected.items():
         observed: Counter = Counter()
         with gzip.open(output / sample / f"{sample}.ctss.tsv.gz", "rt") as stream:
@@ -382,10 +385,9 @@ def main() -> None:
             # The sheet at a URL: Nextflow reads it directly, on the host (so through the
             # loopback even when tasks use Docker's host.docker.internal), and the run saves
             # what it read beside its trace files.
-            shutil.copyfile(sheet, work / "inputs" / sheet.name)
-            url = f"{base_url.replace('host.docker.internal', '127.0.0.1')}/{sheet.name}"
+            url = served_sheet(sheet, work / "inputs", base_url)
             assert run_tss(work, url, docker=args.docker).returncode == 0
-            saved = list((work / "published/samples/trace").glob("samplesheet_*.tsv"))
+            saved = saved_sheets(work)
             assert len(saved) == 1 and saved[0].read_bytes() == sheet.read_bytes(), saved
             # The real-tool run adds a library with a wrong trim_5p.
             check_trace(work, len(LIBRARIES) + 1 if args.docker else len(LIBRARIES))

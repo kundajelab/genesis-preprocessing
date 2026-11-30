@@ -20,6 +20,7 @@ from verify_pipeline import (
     executor_limits,
     in_parallel,
     launch_folder,
+    run_folder,
     run_logged,
     saved_sheets,
     serve,
@@ -221,7 +222,7 @@ def check_outputs(work: Path, *, docker: bool) -> None:
         "ATAC_QC": 3,
         "MULTIQC_REPORT": 1,
     }, counts
-    published = work / "published" / "samples" / "output"
+    published = run_folder(work) / "output"
     for path in published.rglob("*"):
         assert not path.name.endswith((".fastq", ".fastq.gz", ".bam", ".bai")), path
     for sample in ("rep1", "rep2", "bare"):

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Print the work directory of a task given its hash (e.g. "ab/123456"), searching every run
-# in the workspace.
+# in the workspace (WORKSPACE/NAME/work or WORKSPACE/FOLDER/NAME/work).
 set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
@@ -13,7 +13,7 @@ workspace=${2:-$("$script_dir/get-default-workspace.sh")}
 first_dir=$(dirname -- "$task_hash")
 second_dir=$(basename -- "$task_hash")
 work_dir=$(
-    find "$workspace" -mindepth 2 -maxdepth 2 -type d -name work \
+    find "$workspace" -mindepth 2 -maxdepth 3 -type d -name work \
     | while read -r run_work_dir; do
         sub_dir="$run_work_dir/$first_dir"
         if [[ -d "$sub_dir" ]]; then
