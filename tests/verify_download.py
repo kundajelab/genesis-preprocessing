@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -199,7 +200,13 @@ def add_sra_run(
     publish(root, base, f"{base}/sdl/{run}", json.dumps(located).encode())
 
 
-def run_harness(folder: Path, tools: Path, base: str, samples: list[dict[str, str]]) -> int:
+def run_harness(
+    folder: Path,
+    tools: Path,
+    base: str,
+    samples: list[dict[str, str]],
+    alternatives: str = "",
+) -> int:
     folder.mkdir()
     sheet = folder / "samples.tsv"
     columns = ["sample_id", "layout", "read1_url", "read2_url"]
@@ -236,6 +243,8 @@ def run_harness(folder: Path, tools: Path, base: str, samples: list[dict[str, st
         "-ansi-log",
         "false",
     ]
+    if alternatives:
+        command += ["--url_alternatives", alternatives]
     environment = {
         **os.environ,
         # Nextflow adds the main script's bin/ to PATH, and the harness is in tests/.
@@ -313,8 +322,16 @@ def sample(sample_id: str, layout: str, urls: list[str]) -> dict[str, str]:
     }
 
 
+def closed_port() -> int:
+    """A local port nothing listens on, so connections to it are refused."""
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        return listener.getsockname()[1]
+
+
 def check_downloads(work: Path, tools: Path, root: Path, base: str) -> None:
-    """SRA runs converted, and samples whose SRA run fails fetched from their URLs."""
+    """SRA runs converted, samples whose SRA run fails fetched from their URLs, and URLs that
+    fail fetched from their alternatives."""
     expected: dict[str, list[bytes]] = {}
     samples = []
     # Converted from SRA. Their ENA FASTQs are not served: using them would fail. A run with a
@@ -365,19 +382,43 @@ def check_downloads(work: Path, tools: Path, root: Path, base: str) -> None:
     publish(root, base, plain, gzip.compress(ena_fastq("X", 1, reads("plain")).encode(), mtime=0))
     expected["plain"] = [(root / "elsewhere/plain_R1.fastq.gz").read_bytes()]
     samples.append(sample("plain", "SE", [plain]))
+    # A server that refuses connections, as CNCB's HTTPS one did: each mate is fetched from its
+    # alternative, the same path on the test server (--url_alternatives).
+    down = f"http://127.0.0.1:{closed_port()}"
+    expected["alternative"] = []
+    for mate in (1, 2):
+        contents = gzip.compress(ena_fastq("A", mate, reads(f"alt{mate}")).encode(), mtime=0)
+        publish(root, base, f"{base}/mirror/alt_R{mate}.fastq.gz", contents)
+        expected["alternative"].append(contents)
+    samples.append(
+        sample("alternative", "PE", [f"{down}/mirror/alt_R{mate}.fastq.gz" for mate in (1, 2)])
+    )
 
     folder = work / "downloads"
-    assert run_harness(folder, tools, base, samples) == 0, folder
+    assert run_harness(folder, tools, base, samples, f"{down}/={base}/") == 0, folder
     tasks = task_folders(folder)
     # One task per sample in DOWNLOAD_SRA, with the plain URL never asked of NCBI, and one per
     # sample fetched from its URLs: the plain one and each fallback.
-    sra_ids = sorted(sample_id for sample_id in expected if sample_id != "plain")
+    urls_only = ["plain", "alternative"]
+    sra_ids = sorted(sample_id for sample_id in expected if sample_id not in urls_only)
     assert sorted(tasks) == sorted(
         [("DOWNLOAD_SRA", sample_id) for sample_id in sra_ids]
-        + [("DOWNLOAD_URLS", sample_id) for sample_id in [*fallbacks, "plain"]]
+        + [("DOWNLOAD_URLS", sample_id) for sample_id in [*fallbacks, *urls_only]]
     ), sorted(tasks)
     assert all(len(attempts) == 1 for attempts in tasks.values()), tasks
     task = {key: attempts[0] for key, attempts in tasks.items()}
+    # Each mate tried at the refused server first, then at its alternative, in one attempt; a URL
+    # that works, or has no alternative, is tried alone.
+    errors = (task["DOWNLOAD_URLS", "alternative"] / ".command.err").read_text()
+    for mate in (1, 2):
+        assert (
+            f"{down}/mirror/alt_R{mate}.fastq.gz failed; trying {base}/mirror/alt_R{mate}.fastq.gz"
+            in errors
+        ), errors
+    for sample_id in [*fallbacks, "plain"]:
+        assert (
+            "failed; trying" not in (task["DOWNLOAD_URLS", sample_id] / ".command.err").read_text()
+        )
     assert (
         "MD5 differs from NCBI's" in (task["DOWNLOAD_SRA", "bad_md5"] / ".command.err").read_text()
     )

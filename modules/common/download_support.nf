@@ -22,6 +22,20 @@ def readUrls(meta) {
     meta.layout == 'PE' ? [meta.read1_url, meta.read2_url] : [meta.read1_url]
 }
 
+// A URL, then each alternative to try in turn when it fails (DOWNLOAD_URLS): for every
+// PREFIX=ALTERNATIVE pair in params.url_alternatives (comma-separated) whose PREFIX begins the URL,
+// the URL with ALTERNATIVE in its place, e.g. CNCB's FTP server for its HTTPS one.
+def urlAlternatives(url) {
+    def alternatives = (params.url_alternatives ?: '').tokenize(',').collect { pair ->
+        def parts = pair.trim().split('=', 2)
+        if (parts.size() != 2 || !parts[0] || !parts[1]) {
+            error("--url_alternatives: '${pair}' is not PREFIX=ALTERNATIVE")
+        }
+        url.startsWith(parts[0]) ? parts[1] + url.substring(parts[0].length()) : null
+    }
+    return [url] + alternatives.findAll { alternative -> alternative != null }
+}
+
 // The summed size of URLs' files as their servers report them, or -1 if any reports none. Looked
 // up here, on the manager, rather than passed in, so sizes change no task's cache key.
 def urlBytes(urls) {
