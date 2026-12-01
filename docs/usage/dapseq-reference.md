@@ -156,7 +156,9 @@ fetched from its URLs instead, with a warning and the reason in the run's log;
 any other conversion failure stops the run. `DOWNLOAD_URLS` fetches those samples,
 and all others, from their URLs as given, up to eight samples at once, since ENA
 refuses clients with too many connections; mates with matching basenames are fine.
-`--sra_locate_url` sets NCBI's locator.
+`--sra_locate_url` sets NCBI's locator. A URL that fails is fetched from its alternatives in
+`--url_alternatives`, comma-separated `PREFIX=ALTERNATIVE` pairs; by default CNCB's FTP server
+for its HTTPS one (`download.cncb.ac.cn` and `download.big.ac.cn`), the same files.
 
 ## Analysis choices
 
