@@ -206,21 +206,29 @@ def run_harness(
     base: str,
     samples: list[dict[str, str]],
     alternatives: str = "",
+    settings: str = "",
+    *,
+    resume: bool = False,
 ) -> int:
-    folder.mkdir()
+    """Run the harness on samples in folder, with extra Nextflow settings if given. A resumed
+    run reuses the folder's sheet and settings, and writes its trace and logs with a -resume
+    suffix (trace-resume.tsv)."""
+    suffix = "-resume" if resume else ""
     sheet = folder / "samples.tsv"
-    columns = ["sample_id", "layout", "read1_url", "read2_url"]
-    sheet.write_text(
-        "\t".join(columns)
-        + "\n"
-        + "".join("\t".join(row[c] for c in columns) + "\n" for row in samples)
-    )
     limits = folder / "limits.config"
-    limits.write_text(executor_limits(docker=False))
+    if not resume:
+        folder.mkdir()
+        columns = ["sample_id", "layout", "read1_url", "read2_url"]
+        sheet.write_text(
+            "\t".join(columns)
+            + "\n"
+            + "".join("\t".join(row[c] for c in columns) + "\n" for row in samples)
+        )
+        limits.write_text(executor_limits(docker=False) + settings)
     command = [
         "nextflow",
         "-log",
-        str(folder / "nextflow.log"),
+        str(folder / f"nextflow{suffix}.log"),
         "run",
         str(ROOT / "tests/download_harness.nf"),
         # The profiles are defined with each workflow's settings; DOWNLOAD uses none of the rest.
@@ -237,7 +245,7 @@ def run_harness(
         "--sra_locate_url",
         f"{base}/sdl/",
         "-with-trace",
-        str(folder / "trace.tsv"),
+        str(folder / f"trace{suffix}.tsv"),
         "-work-dir",
         str(folder / "work"),
         "-ansi-log",
@@ -245,6 +253,8 @@ def run_harness(
     ]
     if alternatives:
         command += ["--url_alternatives", alternatives]
+    if resume:
+        command.append("-resume")
     environment = {
         **os.environ,
         # Nextflow adds the main script's bin/ to PATH, and the harness is in tests/.
@@ -260,17 +270,18 @@ def run_harness(
         command,
         cwd=folder,
         env=environment,
-        log=folder / "output.log",
+        log=folder / f"output{suffix}.log",
         timeout=300,
         expect_failure=True,
     )
     return result.returncode
 
 
-def task_folders(folder: Path) -> dict[tuple[str, str], list[Path]]:
+def task_folders(folder: Path, trace: str = "trace.tsv") -> dict[tuple[str, str], list[Path]]:
     """Each attempt's task folder, from the harness's trace, by process and sample: the process
-    is DOWNLOAD_SRA or DOWNLOAD_URLS, and the sample its task's tag."""
-    with (folder / "trace.tsv").open() as stream:
+    is DOWNLOAD_SRA or DOWNLOAD_URLS, and the sample its task's tag. A resumed run's trace lists
+    its cached tasks too."""
+    with (folder / trace).open() as stream:
         rows = list(csv.DictReader(stream, delimiter="\t"))
     tasks: dict[tuple[str, str], list[Path]] = {}
     for row in rows:
@@ -411,14 +422,9 @@ def check_downloads(work: Path, tools: Path, root: Path, base: str) -> None:
     # that works, or has no alternative, is tried alone.
     errors = (task["DOWNLOAD_URLS", "alternative"] / ".command.err").read_text()
     for mate in (1, 2):
-        assert (
-            f"{down}/mirror/alt_R{mate}.fastq.gz failed; trying {base}/mirror/alt_R{mate}.fastq.gz"
-            in errors
-        ), errors
+        assert f"url-fetch: {down}/mirror/alt_R{mate}.fastq.gz: curl: (7)" in errors, errors
     for sample_id in [*fallbacks, "plain"]:
-        assert (
-            "failed; trying" not in (task["DOWNLOAD_URLS", sample_id] / ".command.err").read_text()
-        )
+        assert "url-fetch:" not in (task["DOWNLOAD_URLS", sample_id] / ".command.err").read_text()
     assert (
         "MD5 differs from NCBI's" in (task["DOWNLOAD_SRA", "bad_md5"] / ".command.err").read_text()
     )
@@ -497,20 +503,65 @@ def check_downloads(work: Path, tools: Path, root: Path, base: str) -> None:
 
 
 def check_failure(work: Path, tools: Path, root: Path, base: str) -> None:
-    """A sample whose SRA run and URLs both fail stops the run, in DOWNLOAD_URLS."""
+    """A sample that cannot be fetched on the last attempt is skipped, not stopping the run: a
+    corrupt file (after its SRA run failed too) and an unreachable server, each with its reason
+    and its log published. On -resume both are fetched again, while a sample that was fetched
+    stays cached; one that is fetched then loses its stale failure files."""
     run = "SRR0000006"
     add_sra_run(root, base, run, [reads("z")], md5="0" * 32)
     (url,) = ena_urls(base, run, "SE")
     publish(root, base, url, b"\x1f\x8b\x08\x00truncated")
+    unreachable = f"http://127.0.0.1:{closed_port()}/gone/unreachable_R1.fastq.gz"
+    fine = f"{base}/elsewhere/fine_R1.fastq.gz"
+    publish(root, base, fine, gzip.compress(ena_fastq("F", 1, reads("fine")).encode(), mtime=0))
+    samples = [
+        sample("broken", "SE", [url]),
+        sample("unreachable", "SE", [unreachable]),
+        sample("fine", "SE", [fine]),
+    ]
     folder = work / "failure"
-    assert run_harness(folder, tools, base, [sample("broken", "SE", [url])]) != 0, folder
+    published = folder / "published" / "output" / "Plant"
+    # A short time limit, so url-fetch gives up on the unreachable server within seconds.
+    settings = "process { withName: 'DOWNLOAD_URLS' { time = '10s' } }\n"
+    assert run_harness(folder, tools, base, samples, settings=settings) == 0, folder
     tasks = task_folders(folder)
     (sra_task,) = tasks["DOWNLOAD_SRA", "broken"]
     assert "MD5 differs from NCBI's" in (sra_task / ".command.err").read_text()
-    # The first attempt and its two retries.
-    assert len(tasks["DOWNLOAD_URLS", "broken"]) == 3, tasks
-    errors = failed_task_errors(folder / "work")
-    assert "broken.read1.fastq.gz" in errors, errors[-3000:]
+    # The first attempt and its two retries; the last records the reason and succeeds.
+    for sample_id in ("broken", "unreachable"):
+        assert len(tasks["DOWNLOAD_URLS", sample_id]) == 3, tasks
+    reasons = {
+        "broken": f"Download failed: read1: {url} is not a complete gzip file\n",
+        "unreachable": f"Download failed: read1: {unreachable}: curl: (7) ",
+    }
+    log = (folder / "nextflow.log").read_text()
+    for sample_id, reason in reasons.items():
+        text = (published / sample_id / f"{sample_id}.failure-reason.txt").read_text()
+        assert text.startswith(reason) and text.count("\n") == 1, text
+        errors = (published / sample_id / f"{sample_id}.download-errors.log").read_text()
+        assert reason.strip() in errors, errors
+        assert f"{sample_id}: skipped: {text.strip()}" in log, log[-3000:]
+        assert not list((published / sample_id).glob("*.fastq*")), sample_id
+    assert "url-fetch: " + unreachable + ": curl: (7)" in errors, errors
+    downloads = (folder / "published" / "downloads.tsv").read_text()
+    assert downloads == "fine\tfine.read1.fastq.gz\n", downloads
+    assert not list((published / "fine").glob("*fail*")), list((published / "fine").iterdir())
+
+    # Resumed with the corrupt file fixed: both skipped samples are fetched again, and the fine
+    # one is not.
+    publish(root, base, url, gzip.compress(ena_fastq(run, 1, reads("fixed")).encode(), mtime=0))
+    assert run_harness(folder, tools, base, samples, resume=True) == 0, folder
+    with (folder / "trace-resume.tsv").open() as stream:
+        statuses = {row["name"]: row["status"] for row in csv.DictReader(stream, delimiter="\t")}
+    assert statuses["DOWNLOAD:DOWNLOAD_URLS (fine)"] == "CACHED", statuses
+    assert statuses["DOWNLOAD:DOWNLOAD_SRA (broken)"] == "CACHED", statuses
+    assert statuses["DOWNLOAD:DOWNLOAD_URLS (broken)"] == "COMPLETED", statuses
+    assert statuses["DOWNLOAD:DOWNLOAD_URLS (unreachable)"] == "COMPLETED", statuses
+    assert not list((published / "broken").glob("*fail*")), list((published / "broken").iterdir())
+    assert not (published / "broken" / "broken.download-errors.log").exists()
+    assert (published / "unreachable" / "unreachable.failure-reason.txt").exists()
+    downloads = (folder / "published" / "downloads.tsv").read_text()
+    assert downloads == "broken\tbroken.read1.fastq.gz\nfine\tfine.read1.fastq.gz\n", downloads
 
 
 def check_crash(work: Path, tools: Path, root: Path, base: str) -> None:

@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Usage: url-fetch FILE SECONDS WINDOW URL [ALTERNATIVE...]
+#
+# Fetch FILE from the first of its URLs that works: the URL, then each alternative (one server's
+# files under another protocol, e.g. CNCB's FTP server for its HTTPS one). Each try resumes what
+# the one before left. The URLs are tried in turn, in rounds, so a server that recovers is used
+# again: each try retries quickly (curl's backoff: 1, 2, then 4 seconds), and each round after
+# the first waits 30 seconds, then twice as long as the last, up to 5 minutes. No round starts
+# after WINDOW seconds, and no try runs past SECONDS. Each failed try is reported on stderr.
+#
+# Exits 0 when fetched. Exits 2 when every try failed, printing the reason (the last URL tried and
+# curl's error) on stdout as one line. Exits 1 on a local failure (FILE could not be written).
+#
+# Used by DOWNLOAD_URLS. Nextflow puts this folder, workflows/bin/ beside the workflow scripts, on
+# each task's PATH, inside the container too; the images do not have it. Tests that run a module
+# from tests/ put it on PATH themselves. Nextflow does not include bin/ scripts in task hashes, so
+# a change here reruns no cached task on -resume.
+set -euo pipefail
+
+if (($# < 4)); then
+    printf 'Usage: %s FILE SECONDS WINDOW URL [ALTERNATIVE...]\n' "$0" >&2
+    exit 1
+fi
+file=$1
+stop=$((SECONDS + $2))
+window=$((SECONDS + $3))
+shift 3
+
+pause=30
+tries=0
+last=""
+while :; do
+    for url in "$@"; do
+        remaining=$((stop - SECONDS))
+        ((remaining > 0)) || break 2
+        status=0
+        error=$(curl --fail --silent --show-error --location --retry 3 --retry-all-errors \
+            --retry-max-time "$remaining" --max-time "$remaining" --connect-timeout 60 \
+            --continue-at - --output "$file" "$url" 2>&1) || status=$?
+        if ((status == 0)); then
+            exit 0
+        fi
+        tries=$((tries + 1))
+        # curl's last line is its error, e.g. "curl: (7) Failed to connect to ...".
+        last="$url: ${error##*$'\n'}"
+        printf 'url-fetch: %s\n' "$last" >&2
+        case $status in
+            # A local failure: writing FILE (23), reading (26), or out of memory (27).
+            23 | 26 | 27) exit 1 ;;
+        esac
+    done
+    wait=$((window - SECONDS < pause ? window - SECONDS : pause))
+    ((wait > 0)) || break
+    sleep "$wait"
+    pause=$((pause * 2 < 300 ? pause * 2 : 300))
+done
+printf '%s (%d tries over %d minutes)\n' "${last:-no time left to try $1}" "$tries" \
+    $((SECONDS / 60))
+exit 2
