@@ -104,6 +104,12 @@ workflow {
     indexes = GET_REFERENCES.out.indexes
     // Parameters given on the command line arrive as strings.
     DOWNLOAD(samples)
+    // A treatment whose control was skipped (DOWNLOAD) has no peaks.
+    DOWNLOAD.out.failures.subscribe { meta, _reason ->
+        sheetRows.findAll { row -> row.control == meta.id }.each { row ->
+            log.warn("${row.id}: no peaks called: its control ${meta.id} was skipped")
+        }
+    }
     // A single read path for SE, a list for PE.
     downloaded = DOWNLOAD.out.downloads.map { meta, mates ->
         tuple(meta.id, meta, mates.size() == 1 ? mates[0] : mates)
@@ -150,7 +156,8 @@ workflow {
         .mix(QC.out.reports.map { _meta, reports -> reports })
         .mix(METADATA.out.metadata.map { _meta, path -> path })
         .flatten().collect().map { paths -> paths.sort { path -> path.name } }
-    multiqcSamples = samples.map { meta ->
+    // Only the samples downloaded: a skipped one has no reports.
+    multiqcSamples = downloaded.map { _id, meta, _reads ->
         [id: meta.id, species: meta.species, ref_id: meta.ref_id,
          reference_fasta: meta.reference_fasta, layout: meta.layout, control: meta.control]
     }.collect().map { rows -> rows.sort { row -> row.id } }

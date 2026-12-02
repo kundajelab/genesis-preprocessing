@@ -3,7 +3,11 @@ include { readUrls ; urlAlternatives ; urlTime } from './download_support'
 
 // A sample's FASTQs from its URLs as given, or from their alternatives where those fail (for
 // CNCB, its FTP server for its HTTPS one); decompressing them also checks their gzip integrity.
-// For samples with no SRA run, and those whose run DOWNLOAD_SRA could not use.
+// For samples with no SRA run, and those whose run DOWNLOAD_SRA could not use. A sample that
+// still cannot be fetched on the last attempt is skipped rather than stopping the run: the task
+// succeeds with no FASTQs, publishing SAMPLE.failure-reason.txt (one line: "Download failed:
+// ...") and SAMPLE.download-errors.log (every failed try). A local failure (a file that could
+// not be written) still stops the run.
 process DOWNLOAD_URLS {
     // ENA caps each connection and refuses (HTTP 403) clients with too many.
     maxForks 8
@@ -17,54 +21,76 @@ process DOWNLOAD_URLS {
     time { urlTime(meta, task.attempt) }
     container "${dotenv('GENESIS_SRA_IMAGE')}"
     tag "${meta.id}"
-    publishDir "${params.publish_base}/output", mode: 'copy', pattern: '*.fastq.lines',
+    publishDir "${params.publish_base}/output", mode: 'copy',
+        pattern: '{*.fastq.lines,*.failure-reason.txt,*.download-errors.log}',
         saveAs: { name -> "${meta.species}/${meta.id}/${name}" }
     input:
-    val meta
+    // rerun: a value that changes the task's cache key, so a sample that failed before is
+    // fetched again on -resume rather than skipped again (DOWNLOAD).
+    tuple val(meta), val(_rerun)
     output:
-    tuple val(meta), path("${meta.id}.read*.fastq.gz", arity: '1..2'), emit: downloads
-    path "${meta.id}.fastq.lines", emit: counts
+    // One path or two (no arity: Nextflow checks it even when the output is optional, as when a
+    // skipped sample has none); DOWNLOAD makes it a list and checks the count.
+    tuple val(meta), path("${meta.id}.read*.fastq.gz"), optional: true, emit: downloads
+    path "${meta.id}.fastq.lines", optional: true, emit: counts
+    tuple val(meta), path("${meta.id}.failure-reason.txt"), optional: true, emit: failure
+    path "${meta.id}.download-errors.log", optional: true, emit: errors
     script:
     def id = meta.id
     // Each mate's URL, then its alternatives (params.url_alternatives).
     def sources = readUrls(meta).collect { url -> urlAlternatives(url) }
+    // url-fetch keeps trying for up to 4/5 of the time limit, leaving the rest for checking the
+    // files, and starts no new round of tries after half of that (at most an hour), so an
+    // unreachable server holds the job for about an hour, not its whole time limit.
+    def seconds = Math.max(1L, (task.time.toSeconds() * 0.8) as long)
+    def window = Math.min(3600L, (seconds / 2) as long)
+    def lastAttempt = task.attempt > task.maxRetries
     """
     set -o pipefail
-    retrying_curl() {
-        curl --fail --silent --show-error --location --retry-all-errors --connect-timeout 60 "\$@"
-    }
-    # Fetch FILE from the first of its URLs that works, each resuming what the one before left
-    # (one server's files under two protocols). A URL with an alternative after it gets a few
-    # quick retries (curl's backoff: 1, 2, then 4 seconds); the last gets the full 20, 30 seconds
-    # apart, as a server's brief outage needs.
-    fetch() {
-        local file=\$1
-        shift
-        while ((\$# > 1)); do
-            if retrying_curl --retry 3 --continue-at - --output "\$file" "\$1"; then
-                return 0
-            fi
-            printf '%s failed; trying %s\\n' "\$1" "\$2" >&2
-            shift
-        done
-        retrying_curl --retry 20 --retry-delay 30 --continue-at - --output "\$file" "\$1"
+    log='${id}.download-errors.log'
+    : > "\$log"
+    # Give up on the sample: on the last attempt record why and succeed with no FASTQs, otherwise
+    # fail, for Nextflow to try again.
+    give_up() {
+        printf 'Download failed: %s\\n' "\$1" | tee -a "\$log" >&2
+        if [[ ${lastAttempt} == true ]]; then
+            printf 'Download failed: %s\\n' "\$1" > '${id}.failure-reason.txt'
+            rm -f '${id}'.read*.fastq.gz '${id}'.read*.lines
+            exit 0
+        fi
+        exit 1
     }
 
     # Each mate's URLs on a line, read from a here-document so that no URL is parsed as shell code.
     mate=0
     while read -r -u 3 -a urls; do
         mate=\$((mate + 1))
-        fetch "${id}.read\$mate.fastq.gz" "\${urls[@]}"
-        pigz -dc "${id}.read\$mate.fastq.gz" | wc -l | tr -d ' ' > "${id}.read\$mate.lines"
+        file="${id}.read\$mate.fastq.gz"
+        status=0
+        reason=\$(url-fetch "\$file" ${seconds} ${window} "\${urls[@]}" 2>> "\$log") || status=\$?
+        if ((status == 2)); then
+            give_up "read\$mate: \$reason"
+        elif ((status != 0)); then
+            cat "\$log" >&2
+            exit "\$status"
+        fi
+        if ! pigz -dc "\$file" 2>> "\$log" | wc -l | tr -d ' ' > "${id}.read\$mate.lines"; then
+            give_up "read\$mate: \${urls[0]} is not a complete gzip file"
+        fi
     done 3<< 'END_OF_URLS'
 ${sources.collect { urls -> urls.join(' ') }.join('\n')}
 END_OF_URLS
+    cat "\$log" >&2
     # Whole FASTQ records, at least one, and as many in each mate.
-    awk '{if (\$1 == 0 || \$1 % 4) exit 1; print \$1}' '${id}.read1.lines' > '${id}.fastq.lines'
-    if (( ${sources.size()} == 2 )); then
-        cmp -s '${id}.read1.lines' '${id}.read2.lines'
+    read1=\$(cat '${id}.read1.lines')
+    if ((read1 == 0 || read1 % 4)); then
+        give_up "read1 has \$read1 lines, not whole FASTQ records"
     fi
-    rm '${id}'.read*.lines
+    if (( ${sources.size()} == 2 )) && ! cmp -s '${id}.read1.lines' '${id}.read2.lines'; then
+        give_up "read1 has \$read1 lines but read2 \$(cat '${id}.read2.lines')"
+    fi
+    printf '%s\\n' "\$read1" > '${id}.fastq.lines'
+    rm "\$log" '${id}'.read*.lines
     """
     stub:
     def second = meta.layout == 'PE' ? "cp '${meta.id}.read1.fastq.gz' '${meta.id}.read2.fastq.gz'" : ''
