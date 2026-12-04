@@ -104,11 +104,9 @@ version. The FASTA has 20 contigs (`Chr01`–`Chr10`, 8 scaffolds, `Mt` 468,628 
 
 ## scATAC barcode lists
 
-The 10x ATAC barcode list (`737K-cratac-v1.txt`) is downloaded into the references folder when
-it is missing. 10x does not allow redistributing it, so it is not in this repository. The
-multiome ATAC libraries (6 Sorghum and 8 A. thaliana) need the multiome list
-(`737K-arc-v1.txt`), which only ships inside Cell Ranger ARC, so their rows use `-`: barcodes
-are not corrected, and reads with a barcode error are dropped. With Cell Ranger ARC's list in
-the references folder, set `barcode_whitelist` to its name. The 2 sci-ATAC libraries (Sorghum)
-have no barcode list: their combinatorial barcodes are used whole, uncorrected, so their rows
-must use `-`.
+The 10x ATAC barcode list (`737K-cratac-v1.txt`) is downloaded into the references folder when it
+is missing. 10x does not allow redistributing it, so it is not in this repository. The multiome
+ATAC libraries (6 Sorghum and 8 A. thaliana) need the multiome list (`737K-arc-v1.txt`), which is
+downloaded from a published, versioned record stored on Zenodo. The 2 sci-ATAC libraries (Sorghum)
+have no barcode list: their combinatorial barcodes are used whole, uncorrected, so their rows must
+use `-`.
