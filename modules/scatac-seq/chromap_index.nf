@@ -23,8 +23,9 @@ process CHROMAP_INDEX {
     cpus 2
     // chromap peaks at about 10 bytes per reference base while indexing, for an index of about
     // 5 bytes per base (measured on 50 and 200 Mb genomes). ref.length is the summed chrom sizes.
+    // Locally, on 2 CPUs, the Sorghum index (730 Mb) took 25 seconds and peaked at 7.2 GB.
     memory { oomMemoryOf(task, 2.GB + 12.B * ref.length) }
-    time { retryTimeOf(task, 1.h) }
+    time { retryTimeOf(task, 15.min + 15.min * (ref.length / 1e9)) }
     // Retry with twice the memory or time when an attempt ran out of it (modules/common/retry.nf).
     errorStrategy { retryErrorStrategy(task) }
     maxRetries 2

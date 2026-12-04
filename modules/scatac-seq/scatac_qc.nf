@@ -1,9 +1,16 @@
 include { dotenv } from 'plugin/nf-dotenv'
+include { oomMemoryOf ; retryTimeOf ; retryErrorStrategy } from '../common/retry'
 
 process SCATAC_QC {
     cpus 2
-    memory 8.GB
-    time 4.h
+    // As ATAC_QC, mostly computeMatrix over the gene starts. In two runs of
+    // samplesheets/scatac-reads-test.tsv on Perlmutter, 26 pseudobulks (0.5-15 GB of fragments)
+    // peaked at 2.7-3.1 GB and took 25-52 minutes, whatever their size. Allow 4 GB and 1.5 hours.
+    memory { oomMemoryOf(task, 4.GB) }
+    time { retryTimeOf(task, 1.5.h) }
+    // Retry with twice the memory or time when an attempt ran out of it (modules/common/retry.nf).
+    errorStrategy { retryErrorStrategy(task) }
+    maxRetries 2
     container "${dotenv('GENESIS_DEEPTOOLS_IMAGE')}"
     tag "${meta.id}"
     publishDir {
@@ -33,7 +40,9 @@ process SCATAC_QC {
     mkdir -p "\$MPLCONFIGDIR"
     gzip -dc '${peaks}' > peaks.bed
     peaks=\$(wc -l < peaks.bed | tr -d ' ')
-    cells=\$(cut -f4 '${fragments}' | sort -u | wc -l | tr -d ' ')
+    # Distinct barcodes, held in memory: the images' sort (uutils) took over 8 GB to sort 15 GB of
+    # fragments' barcodes.
+    cells=\$(awk -F '\\t' '!(\$4 in seen) {seen[\$4]; n++} END {print n + 0}' '${fragments}')
     fragments=\$(wc -l < '${fragments}' | tr -d ' ')
     insertions=\$(samtools view -c '${cuts_bam}')
     in_peaks=\$(samtools view -c -L peaks.bed '${cuts_bam}')

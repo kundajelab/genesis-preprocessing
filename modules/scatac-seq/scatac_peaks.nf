@@ -4,8 +4,13 @@ include { oomMemoryOf ; retryTimeOf ; retryErrorStrategy } from '../common/retry
 process SCATAC_PEAKS {
     // As CALL_PEAKS: MACS3 bounds its threads and peak workers to --threads.
     cpus 4
-    memory { oomMemoryOf(task, 1.GB + 1.B * (0.5 * fragments.size()).toLong()) }
-    time { retryTimeOf(task, 1.h) }
+    // MACS3's BEDPE pileup and its peak workers: peak RSS in the scATAC test sheet's first run was
+    // 0.2-5.4 GB for 0.5-2 GB of fragments, 7.7 GB for 4 GB and 21.9 GB for 15 GB. A worker killed
+    // for memory can leave MACS3 waiting until the time limit instead of failing.
+    memory { oomMemoryOf(task, 4.GB + 1.B * (1.5 * fragments.size()).toLong()) }
+    // Those runs took 0.3-7 minutes, under 0.5 per GB. A tight limit also ends sooner a MACS3
+    // left waiting on a killed worker; that attempt is retried with twice the memory.
+    time { retryTimeOf(task, 10.min + 1.min * (fragments.size() / 1e9)) }
     // Retry with twice the memory or time when an attempt ran out of it (modules/common/retry.nf).
     errorStrategy { retryErrorStrategy(task) }
     maxRetries 2

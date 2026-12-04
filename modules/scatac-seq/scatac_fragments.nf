@@ -3,8 +3,11 @@ include { oomMemoryOf ; retryTimeOf ; retryErrorStrategy } from '../common/retry
 
 process SCATAC_FRAGMENTS {
     cpus 2
+    // GNU sort -S 1G below. In two runs of samplesheets/scatac-reads-test.tsv on Perlmutter, 26
+    // libraries (0.2-4.6 GB of fragments) all peaked at 1.0 GB and took at most 11 minutes per GB
+    // (31 minutes for 3.8 GB). Allow 15 minutes plus 20 per GB.
     memory { oomMemoryOf(task, 2.GB) }
-    time { retryTimeOf(task, 1.h * (1 + fragments.size() / 1e9)) }
+    time { retryTimeOf(task, 15.min + 20.min * (fragments.size() / 1e9)) }
     // Retry with twice the memory or time when an attempt ran out of it (modules/common/retry.nf).
     errorStrategy { retryErrorStrategy(task) }
     maxRetries 2
