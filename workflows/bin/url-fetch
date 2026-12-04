@@ -3,10 +3,14 @@
 #
 # Fetch FILE from the first of its URLs that works: the URL, then each alternative (one server's
 # files under another protocol, e.g. CNCB's FTP server for its HTTPS one). Each try resumes what
-# the one before left. The URLs are tried in turn, in rounds, so a server that recovers is used
-# again: each try retries quickly (curl's backoff: 1, 2, then 4 seconds), and each round after
-# the first waits 30 seconds, then twice as long as the last, up to 5 minutes. No round starts
-# after WINDOW seconds, and no try runs past SECONDS. Each failed try is reported on stderr.
+# the ones before left. A try that fails having fetched something (the connection dropped, or
+# stayed under 256 KB/s for 5 minutes, as a CNCB transfer did for 12 hours) is resumed at once
+# from the same URL. Otherwise the next URL is tried, in rounds, so a server that recovers is used
+# again: each round after the first waits 30 seconds, then twice as long as the last, up to 5
+# minutes. No round starts after WINDOW seconds, counted from the last progress, so a slow but
+# steady server is kept up with; no try runs past SECONDS. Each failed try is reported on stderr.
+# curl's own --retry is not used: it restarts a transfer from where its try began, discarding
+# what it fetched.
 #
 # Exits 0 when fetched. Exits 2 when every try failed, printing the reason (the last URL tried and
 # curl's error) on stdout as one line. Exits 1 on a local failure (FILE could not be written).
@@ -23,7 +27,8 @@ if (($# < 4)); then
 fi
 file=$1
 stop=$((SECONDS + $2))
-window=$((SECONDS + $3))
+window_length=$3
+window=$((SECONDS + window_length))
 shift 3
 
 pause=30
@@ -31,23 +36,35 @@ tries=0
 last=""
 while :; do
     for url in "$@"; do
-        remaining=$((stop - SECONDS))
-        ((remaining > 0)) || break 2
-        status=0
-        error=$(curl --fail --silent --show-error --location --retry 3 --retry-all-errors \
-            --retry-max-time "$remaining" --max-time "$remaining" --connect-timeout 60 \
-            --continue-at - --output "$file" "$url" 2>&1) || status=$?
-        if ((status == 0)); then
-            exit 0
-        fi
-        tries=$((tries + 1))
-        # curl's last line is its error, e.g. "curl: (7) Failed to connect to ...".
-        last="$url: ${error##*$'\n'}"
-        printf 'url-fetch: %s\n' "$last" >&2
-        case $status in
-            # A local failure: writing FILE (23), reading (26), or out of memory (27).
-            23 | 26 | 27) exit 1 ;;
-        esac
+        while :; do
+            remaining=$((stop - SECONDS))
+            ((remaining > 0)) || break 3
+            # FILE's size so far, to tell whether this try adds to it.
+            before=0
+            [[ ! -f $file ]] || before=$(wc -c < "$file")
+            status=0
+            error=$(curl --fail --silent --show-error --location --max-time "$remaining" \
+                --connect-timeout 60 --speed-limit 262144 --speed-time 300 --continue-at - \
+                --output "$file" "$url" 2>&1) || status=$?
+            if ((status == 0)); then
+                exit 0
+            fi
+            tries=$((tries + 1))
+            # curl's last line is its error, e.g. "curl: (7) Failed to connect to ...".
+            last="$url: ${error##*$'\n'}"
+            printf 'url-fetch: %s\n' "$last" >&2
+            case $status in
+                # A local failure: writing FILE (23), reading (26), or out of memory (27).
+                23 | 26 | 27) exit 1 ;;
+            esac
+            # No progress: on to the next URL. Progress: resume from this URL now, and start
+            # the rounds afresh.
+            after=0
+            [[ ! -f $file ]] || after=$(wc -c < "$file")
+            ((after > before)) || break
+            window=$((SECONDS + window_length))
+            pause=30
+        done
     done
     wait=$((window - SECONDS < pause ? window - SECONDS : pause))
     ((wait > 0)) || break
