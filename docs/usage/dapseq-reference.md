@@ -159,8 +159,9 @@ refuses clients with too many connections; mates with matching basenames are fin
 `--sra_locate_url` sets NCBI's locator. A URL that fails is fetched from its alternatives in
 `--url_alternatives`, comma-separated `PREFIX=ALTERNATIVE` pairs; by default CNCB's FTP server
 for its HTTPS one (`download.cncb.ac.cn` and `download.big.ac.cn`), the same files. A mate's URLs
-are tried in turn, in rounds, for up to an hour per attempt, so a server that recovers is used
-again.
+are tried in turn, in rounds, for up to an hour without progress per attempt, so a server that
+recovers is used again; a transfer that drops or crawls (under 256 KB/s for 5 minutes) is
+resumed where it stopped.
 
 A sample that still cannot be fetched on its last attempt (the server is unreachable, or the
 file is not a complete gzip file of whole FASTQ records) is skipped rather than stopping the run:
