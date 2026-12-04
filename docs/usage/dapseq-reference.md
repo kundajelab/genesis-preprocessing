@@ -73,7 +73,8 @@ be visible to compute nodes and writable by the user; see
 
 The sheet can be a file or an `http(s)` URL ending in `.tsv`, which Nextflow reads
 directly. Each run lives in `WORKSPACE/RUN_NAME/`, where `RUN_NAME` defaults to the sheet's
-basename without `.tsv`, for a URL too (override with `-n`/`--run-name`). The default workspace,
+folder and basename without `.tsv`, for a URL too (e.g. `Sorghum_bicolor/dap-seq-curated`, so
+alike-named sheets of different species get their own folders; override with `-n`/`--run-name`). The default workspace,
 from `scripts/get-default-workspace.sh`, is `$SCRATCH/workspace` when `$SCRATCH`
 is set and `workspace/` in this repository otherwise; override it with
 `-w`/`--workspace`. A run folder contains:
@@ -103,7 +104,8 @@ so each task's `.command.log` records the commands it ran.
 pixi run get-latest-report
 # Follow a task's log by the hash Nextflow prints, hiding `set -x` lines.
 pixi run watch-log ab/123456
-# Totals for a run (hours, disk, utilization) in PERSIST_DIR/RUN_NAME/resources.tsv, with any
+# Totals for a run (hours, disk, utilization) in PERSIST_DIR/RUN_NAME/resources_TIMESTAMP.tsv,
+# TIMESTAMP that of its latest trace files, with any
 # executor, from its trace files and work folder. Only scripts/submit-pipeline.sh runs it
 # automatically, when a run finishes; run it yourself after run-pipeline.sh runs.
 pixi run summarize-resources PERSIST_DIR/RUN_NAME

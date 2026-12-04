@@ -22,6 +22,7 @@ from verify_pipeline import (
     failed_task_errors,
     in_parallel,
     launch_folder,
+    run_folder,
     run_logged,
     saved_sheets,
     serve,
@@ -218,7 +219,7 @@ def check_outputs(work: Path, *, docker: bool) -> None:
         "SCATAC_PSEUDOBULKS:SCATAC_QC": groups,
         "MULTIQC_REPORT": 1,
     }, counts
-    published = work / "published" / "samples" / "output"
+    published = run_folder(work) / "output"
     for path in published.rglob("*"):
         assert not path.name.endswith((".bam", ".bai", ".fragments.bed")), path
     for sample in ("rep1", "rep2"):

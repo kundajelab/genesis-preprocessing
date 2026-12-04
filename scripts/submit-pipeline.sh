@@ -20,8 +20,8 @@ of on the login node; it then submits each task as its own job. Returns once the
   -p, -w, -R, -P, -n, --workflow, the sample sheet, then Nextflow arguments such as -resume.
 * The job runs from the current folder, so relative paths work as with run-pipeline.sh.
 * The walltime caps the whole run. A resubmitted run resumes where the last one stopped.
-* A run that finishes is summarized in resources.tsv beside its trace files
-  (scripts/summarize-resources.sh).
+* A run that finishes is summarized in resources_TIMESTAMP.tsv beside its trace files, with its
+  trace files' timestamp (scripts/summarize-resources.sh).
 
 ARGS:
     -h|--help: Show this message and exit.
@@ -33,7 +33,9 @@ ARGS:
     -C|--cpus: CPUs for the manager job. Default: $cpus
     -M|--mem: Memory for the manager job; Nextflow gets 3/4 of it. Default: $memory
     -L|--log-dir: Folder for the manager's log. Default: $log_dir
-    -J|--job-name: Slurm job name. Default: genesis-INPUT, INPUT the sample sheet's basename
+    -J|--job-name: Slurm job name. Default: genesis-FOLDER-INPUT, FOLDER and INPUT the sample
+        sheet's folder and basename without .tsv (e.g. genesis-Sorghum_bicolor-dap-seq-curated),
+        as the default run name
 EOF
 }
 
@@ -112,7 +114,12 @@ if [[ -z $profile ]]; then
     profile=$("$script_dir/get-default-profile.sh")
 fi
 if [[ -z $job_name ]]; then
-    job_name="genesis-$(basename -- "${sheet:-run}" .tsv)"
+    # The sheet's folder as run-pipeline.sh names the run: a relative file's is the current one.
+    folder=${sheet:-run}
+    if [[ $folder != /* && $folder != http://* && $folder != https://* ]]; then
+        folder="$PWD/$folder"
+    fi
+    job_name="genesis-$(basename -- "$(dirname -- "$folder")")-$(basename -- "${sheet:-run}" .tsv)"
 fi
 
 # Where the manager job goes, by site.
@@ -188,7 +195,7 @@ if ((status == 0)) && [[ -f \$log ]]; then
     work=\$(awk '\$1 == "workDir" && \$2 == ":" {sub(/^[^:]*: /, ""); print; exit}' "\$log")
     if [[ -n \$publish && -n \$work ]]; then
         $(printf '%q' "$script_dir/summarize-resources.sh") "\$publish" "\$work" ||
-            echo "Could not summarize resources in \$publish/resources.tsv" >&2
+            echo "Could not summarize resources in \$publish" >&2
     fi
 fi
 exit "\$status"

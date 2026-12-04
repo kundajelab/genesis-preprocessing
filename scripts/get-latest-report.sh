@@ -12,9 +12,10 @@ if [[ ! -d $workspace ]]; then
     printf 'Workspace not found: %s\n' "$workspace" >&2
     exit 1
 fi
-# Report names end in a sortable timestamp; sort on the file name, not the run folder.
+# Report names end in a sortable timestamp; sort on the file name, not the run folder. Run
+# folders are WORKSPACE/NAME or WORKSPACE/FOLDER/NAME.
 report=$(
-    find "$workspace" -mindepth 3 -maxdepth 3 -type f -path '*/trace/execution_report_*.html' \
+    find "$workspace" -mindepth 3 -maxdepth 4 -type f -path '*/trace/execution_report_*.html' \
     | awk -F/ '{print $NF "\t" $0}' | sort | tail -n1 | cut -f2
 )
 if [[ -z "$report" ]]; then

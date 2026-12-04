@@ -210,11 +210,24 @@ def check_pipeline_references(work: Path) -> None:
     # Locally there is no default and no warning: outputs stay in the workspace.
     local = host_environment(work / "local", {"pixi": pixi, "docker": TRUE})
     assert persist(launch(local, "-R", str(given), str(sheet))) == [] and not warnings[0]
-    # A sheet at a URL goes to Nextflow unchanged, which reads it; its basename names the run.
+    # A sheet's folder and basename name the run, so alike-named sheets of different species get
+    # their own folders; -n/--run-name overrides it.
+    for species in ("Sorghum_bicolor", "Zea_mays"):
+        (work / species).mkdir()
+        named = work / species / "samples.tsv"
+        named.write_text("sample_id\n")
+        run_name = values(launch(local, "-R", str(given), str(named)), "--run_name")
+        assert run_name == [f"{species}/samples"], run_name
+        assert (work / "workspace" / species / "samples").is_dir()
+    renamed = launch(local, "-R", str(given), "-n", "mine", str(sheet))
+    assert values(renamed, "--run_name") == ["mine"], renamed
+    # A sheet at a URL goes to Nextflow unchanged, which reads it; its folder and basename name
+    # the run.
     url = "https://example.org/sheets/remote.tsv"
     remote = launch(local, "-R", str(given), url)
-    assert values(remote, "--input") == [url] and values(remote, "--run_name") == ["remote"], remote
-    assert (work / "workspace" / "remote").is_dir()
+    assert values(remote, "--input") == [url], remote
+    assert values(remote, "--run_name") == ["sheets/remote"], remote
+    assert (work / "workspace" / "sheets" / "remote").is_dir()
 
 
 def check_submit_pipeline(work: Path) -> None:
@@ -272,7 +285,7 @@ def check_submit_pipeline(work: Path) -> None:
     for option in [
         "--no-requeue",
         "--signal=B:TERM@120",
-        "--job-name=genesis-my sheet",
+        f"--job-name=genesis-{work.name}-my sheet",
     ]:
         assert option in options(), (option, options())
     # The job runs where the command ran (compared resolved: macOS temporary folders are symlinks).
@@ -347,7 +360,7 @@ def check_submit_pipeline(work: Path) -> None:
     publish, task = work / "runs/my sheet", work / "scratch/my sheet/work/ab/cdef1234"
     reporting_pixi = f"""#!/bin/sh
 mkdir -p '{publish}/trace' '{task}'
-trace='{publish}/trace/execution_trace_1.txt'
+trace='{publish}/trace/execution_trace_2026-11-30_10-05-03.txt'
 printf 'hash\\tnative_id\\tstatus\\trealtime\\t%%cpu\\tpeak_rss\\twchar\\n' > "$trace"
 printf 'ab/cdef12\\t1\\tCOMPLETED\\t1h\\t100%%\\t1 GB\\t1 GB\\n' >> "$trace"
 printf '#SBATCH -c 1\\n#SBATCH --mem 2048M\\n' > '{task}/.command.run'
@@ -359,7 +372,7 @@ exit "${{EXIT:-0}}"
         work / "reporting", {"sbatch": sbatch, "pixi": reporting_pixi, "apptainer": TRUE}
     )
     assert submit(reporting, "-R", str(work / "refs"), str(sheet)).returncode == 0
-    log = work / "logs/genesis-my sheet-7.out"
+    log = work / f"logs/genesis-{work.name}-my sheet-7.out"
     for status in (3, 0):
         with log.open("w") as stream:
             job = subprocess.run(
@@ -368,9 +381,10 @@ exit "${{EXIT:-0}}"
                 cwd=work, stdout=stream, stderr=subprocess.PIPE, text=True,
             )  # fmt: skip
         assert job.returncode == status, job.stderr
-        summary = publish / "resources.tsv"
+        # Named with the trace files' timestamp.
+        summary = publish / "resources_2026-11-30_10-05-03.tsv"
         assert summary.exists() == (status == 0), (status, log.read_text())
-    summary_lines = (publish / "resources.tsv").read_text().splitlines()
+    summary_lines = summary.read_text().splitlines()
     assert "cpu-hours\t1.000" in summary_lines and "node-hours\tnan" in summary_lines
 
     # Slurm's SIGTERM before the walltime reaches Nextflow, and the job waits for its cleanup.
@@ -391,6 +405,16 @@ exit "${{EXIT:-0}}"
     job_process.send_signal(signal.SIGTERM)
     status = job_process.wait(timeout=30)
     assert status == 143 and marker.exists(), (status, marker.exists())
+    # The job is named after the sheet's folder and basename, as the run is, so alike-named
+    # sheets of different species are told apart; for a URL too.
+    (work / "Zea_mays").mkdir()
+    (work / "Zea_mays" / "rna.tsv").write_text("sample_id\n")
+    for given, name in (
+        ("Zea_mays/rna.tsv", "genesis-Zea_mays-rna"),
+        ("https://example.org/sheets/Sorghum_bicolor/rna.tsv", "genesis-Sorghum_bicolor-rna"),
+    ):
+        assert submit(nersc, "-p", "nersc,test", "-R", str(work / "refs"), given).returncode == 0
+        assert f"--job-name={name}" in options(), (given, options())
 
 
 def check_shim_descriptors(work: Path, shim: Path) -> None:
@@ -467,7 +491,10 @@ def check_resource_summary(work: Path) -> None:
         environment = host_environment(work / f"tools-{len(tools)}", tools, HOME=str(home))
         run = subprocess.run(script, env=environment, capture_output=True, text=True)
         assert run.returncode == 0, run.stderr
-        lines = (persist / "resources.tsv").read_text().splitlines()
+        # Named with the latest trace's timestamp, of the run resumed on 2026-11-02.
+        summaries = sorted(path.name for path in persist.glob("resources*"))
+        assert summaries == ["resources_2026-11-02_00-00-00.tsv"], summaries
+        lines = (persist / summaries[0]).read_text().splitlines()
         pairs = [line.split("\t") for line in lines]
         assert all(len(pair) == 2 for pair in pairs), lines
         assert [name for name, _ in pairs] == [
@@ -515,7 +542,8 @@ def check_resource_summary(work: Path) -> None:
     )  # fmt: skip
     assert local_run.returncode == 0, local_run.stderr
     local_values = dict(
-        line.split("\t") for line in (local / "resources.tsv").read_text().splitlines()
+        line.split("\t")
+        for line in (local / "resources_2026-11-03_00-00-00.tsv").read_text().splitlines()
     )
     # A: 2 CPUs and 4 GB for an hour at 150% and 1 GB; B: 1 CPU and 2 GB for half an hour at 50%
     # and 0.5 GB.
@@ -525,6 +553,28 @@ def check_resource_summary(work: Path) -> None:
         "cpu-hours": "2.500", "mem-gb-hours": "5.000", "node-hours": "nan",
         "gb-written": "1.000", "avg-%cpu": "70.000", "avg-%mem": "25.000",
     }, local_values  # fmt: skip
+
+    # Without WORK_DIR, the work folder is WORKSPACE/FOLDER/NAME/work for PERSIST_DIR/FOLDER/NAME
+    # (the default run names), or else WORKSPACE/NAME/work (e.g. -n NAME). WORKSPACE is
+    # $SCRATCH/workspace here.
+    scratch_root = work / "scratch"
+    for name, run_work in (
+        ("Sorghum_bicolor/rna", scratch_root / "workspace/Sorghum_bicolor/rna/work"),
+        ("mine", scratch_root / "workspace/mine/work"),
+    ):
+        run_persist = work / "persist" / name
+        (run_persist / "trace").mkdir(parents=True)
+        shutil.copy(local / "trace/execution_trace_2026-11-03_00-00-00.txt", run_persist / "trace")
+        shutil.copytree(local_work, run_work)
+        default_run = subprocess.run(
+            [str(ROOT / "scripts/summarize-resources.sh"), str(run_persist)],
+            env=host_environment(
+                work / "tools-default", {}, HOME=str(home), SCRATCH=str(scratch_root)
+            ),
+            capture_output=True, text=True,
+        )  # fmt: skip
+        assert default_run.returncode == 0, (name, default_run.stderr)
+        assert (run_persist / "resources_2026-11-03_00-00-00.tsv").is_file(), name
 
 
 def main() -> None:
