@@ -14,7 +14,7 @@ include { readUrls ; sraRun ; sraTime } from './download_support'
 // (fastq-dump, pigz, a full disk) stops the task.
 process DOWNLOAD_SRA {
     // AWS's copy takes many connections; NCBI's locator is asked once per run.
-    maxForks 32
+    maxForks 64
     // fastq-dump slices and their pigz use them all.
     cpus 8
     // Each fastq-dump slice takes about 100-200 MB; fasterq-dump, on aligned runs, 2.3-3.7 GB.
