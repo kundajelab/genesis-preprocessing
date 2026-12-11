@@ -3,7 +3,7 @@ name = "genesis-preprocessing"
 version = "0.1.0"
 channels = ["conda-forge", "bioconda"]
 platforms = [
-    { name = "sherlock-linux-64", platform = "linux-64", glibc = "2.17" },
+    { name = "sherlock-linux-64", subdir = "linux-64", glibc = "2.17" },
     "osx-arm64", "osx-64"
 ]
 
@@ -25,6 +25,7 @@ pipeline-rna = { cmd = "scripts/run-pipeline.sh --workflow rna-seq", description
 pipeline-tss = { cmd = "scripts/run-pipeline.sh --workflow tss-seq", description = "Run TSS mapping on one sample sheet. Run with --help for usage." }
 pipeline = { cmd = "scripts/run-pipeline.sh", description = "Run the pipeline on one sample sheet. Run with --help for usage." }
 submit-pipeline = { cmd = "scripts/submit-pipeline.sh", description = "Submit a pipeline run to Slurm, the Nextflow manager included. Run with --help for usage." }
+submit-series = { cmd = "scripts/submit-series.sh", description = "Queue the runs listed in a TSV (workflow, sample sheet) to run on Slurm one at a time. Run with --help for usage." }
 install-all = { cmd = "scripts/install-projects.sh", description = "Install locked environments." }
 checks = { cmd = "scripts/check-projects.sh", description = "Run all checks." }
 checks-fast = { cmd = "scripts/check-projects.sh --fast", description = "Run all checks except the Nextflow pipeline regressions." }

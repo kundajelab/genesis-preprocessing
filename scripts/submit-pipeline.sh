@@ -9,6 +9,7 @@ cpus=2
 memory="8G"
 log_dir="$HOME/logs/genesis"
 job_name=""
+serial=""
 
 function usage {
     cat << EOF
@@ -36,6 +37,11 @@ ARGS:
     -J|--job-name: Slurm job name. Default: genesis-FOLDER-INPUT, FOLDER and INPUT the sample
         sheet's folder and basename without .tsv (e.g. genesis-Sorghum_bicolor-dap-seq-curated),
         as the default run name
+    -S|--serial: Queue the run in serial group GROUP: Slurm runs one manager job of the group at
+        a time, and starts the next when one ends, whether it succeeded, failed or was cancelled.
+        The jobs share the Slurm name genesis-serial-GROUP (squeue --me -n genesis-serial-GROUP);
+        the run's own name (-J) labels its log and is the job's comment (squeue -o '%i %k %T').
+        GROUP: letters, digits, '.', '_' or '-'. See scripts/submit-series.sh to queue a list.
 EOF
 }
 
@@ -69,6 +75,10 @@ while (($# >= 1)); do
             job_name=$2
             shift 2
             ;;
+        -S | --serial)
+            serial=$2
+            shift 2
+            ;;
         --)
             shift 1
             break
@@ -80,6 +90,10 @@ while (($# >= 1)); do
 done
 if (($# < 1)); then
     usage >&2
+    exit 2
+fi
+if [[ -n $serial && ! $serial =~ ^[A-Za-z0-9._-]+$ ]]; then
+    printf 'Serial group must be letters, digits, ".", "_" or "-", not: %s\n' "$serial" >&2
     exit 2
 fi
 
@@ -202,11 +216,22 @@ exit "\$status"
 EOF
 )
 
+# A serial group shares one Slurm name, so that singleton runs its jobs one at a time; the log
+# keeps the run's own name. In Slurm's file name patterns a literal % is %%.
+slurm_options=("--job-name=$job_name")
+if [[ -n $serial ]]; then
+    slurm_options=(
+        "--job-name=genesis-serial-$serial"
+        "--dependency=singleton"
+        "--comment=$job_name"
+    )
+fi
+
 mkdir -p -- "$log_dir"
 # A requeued job would start the run again from scratch; resubmit instead, which resumes it.
 job_id=$(printf '%s\n' "$script" | sbatch --parsable \
-    --job-name="$job_name" \
-    --output="$log_dir/%x-%j.out" \
+    "${slurm_options[@]}" \
+    --output="$log_dir/${job_name//%/%%}-%j.out" \
     --time="$time_limit" \
     --cpus-per-task="$cpus" \
     --mem="$memory" \
@@ -220,3 +245,9 @@ Submitted the Nextflow manager as job $job_id (${site_options[*]}, $time_limit, 
     log:    $log_dir/$job_name-$job_id.out
     status: squeue -j $job_id
 EOF
+if [[ -n $serial ]]; then
+    cat << EOF
+    serial: group $serial runs one job at a time; this one waits for those queued before it.
+            squeue --me -n genesis-serial-$serial -o '%i %k %T %r'
+EOF
+fi

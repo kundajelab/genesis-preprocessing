@@ -85,7 +85,9 @@ run works in `WORKSPACE/RUN_NAME/` and keeps its outputs and traces in `PERSIST_
 Perlmutter, `$SCRATCH/workspace` and `$CFS/PROJECT/$USER/runs`), where a resource summary
 (`resources_TIMESTAMP.tsv`, with the trace files' timestamp) is written when it finishes. `pixi run submit-pipeline --help` lists the manager's
 options (walltime, QOS, log folder); the [cluster guide](docs/usage/clusters.md) covers references,
-images, accounts and QOS. The pipeline checks the whole sheet before starting any task.
+images, accounts and QOS, and how to [queue a series of runs one at a
+time](docs/usage/clusters.md#queue-runs-one-at-a-time) with `pixi run submit-series`. The pipeline
+checks the whole sheet before starting any task.
 The sheet can also be an `https` URL ending in `.tsv`; each run saves the sheet it read in its
 `trace/` folder.
 
