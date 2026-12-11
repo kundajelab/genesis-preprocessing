@@ -286,8 +286,10 @@ def check_submit_pipeline(work: Path) -> None:
         "--no-requeue",
         "--signal=B:TERM@120",
         f"--job-name=genesis-{work.name}-my sheet",
+        f"--output={work}/logs/genesis-{work.name}-my sheet-%j.out",
     ]:
         assert option in options(), (option, options())
+    assert not any(option.startswith(("--dependency", "--comment")) for option in options())
     # The job runs where the command ran (compared resolved: macOS temporary folders are symlinks).
     (chdir,) = [option for option in options() if option.startswith("--chdir=")]
     assert Path(chdir.removeprefix("--chdir=")).resolve() == work.resolve(), chdir
@@ -341,6 +343,22 @@ def check_submit_pipeline(work: Path) -> None:
     # NERSC's workflow QOS runs on its own nodes.
     assert submit(nersc, "-Q", "workflow", *run).returncode == 0
     assert "--qos=workflow" in options() and "--constraint=cron" in options(), options()
+    # A serial group shares one Slurm name and singleton, so one runs at a time; the run keeps
+    # its own name for the log (a literal % escaped for Slurm) and as the job's comment.
+    result = submit(nersc, "-S", "batch-1", "-J", "run%1", *run)
+    assert result.returncode == 0, result
+    for option in [
+        "--job-name=genesis-serial-batch-1",
+        "--dependency=singleton",
+        "--comment=run%1",
+        f"--output={work}/logs/run%%1-%j.out",
+    ]:
+        assert option in options(), (option, options())
+    assert "squeue --me -n genesis-serial-batch-1" in result.stdout, result.stdout
+    # The job script finds that log under the run's name, unescaped.
+    assert f"log={work}/logs/run%1-" in script.read_text(), script.read_text()
+    bad_group = submit(nersc, "-S", "two words", *run)
+    assert bad_group.returncode == 2 and "Serial group" in bad_group.stderr, bad_group
 
     # Sherlock: a partition, normal unless given; no images to pull.
     sherlock_tools = {"sbatch": sbatch, "pixi": pixi, "apptainer": TRUE}
@@ -415,6 +433,109 @@ exit "${{EXIT:-0}}"
     ):
         assert submit(nersc, "-p", "nersc,test", "-R", str(work / "refs"), given).returncode == 0
         assert f"--job-name={name}" in options(), (given, options())
+
+
+def check_submit_series(work: Path) -> None:
+    """submit-series.sh checks a whole series, then queues its runs in order in one serial group."""
+    calls, scripts = work / "calls", work / "scripts"
+    calls.mkdir(parents=True)
+    scripts.mkdir()
+    # sbatch records each call's options and script in order; FAIL_AT makes that call fail.
+    sbatch = (
+        f"#!/bin/sh\nn=$(($(ls '{calls}' | wc -l) + 1))\n"
+        '[ "$n" = "${FAIL_AT:-}" ] && exit 1\n'
+        f"printf '%s\\n' \"$@\" > '{calls}/'$n\ncat > '{scripts}/'$n\necho $((100 + n))\n"
+    )
+    sherlock = host_environment(work / "tools", {"sbatch": sbatch, "pixi": TRUE, "apptainer": TRUE})
+    (work / "Zea_mays").mkdir()
+    (work / "Zea_mays" / "rna.tsv").write_text("sample_id\n")
+    (work / "tss sheet.tsv").write_text("sample_id\n")
+
+    def series(text: str, *arguments: str, **variables: str) -> subprocess.CompletedProcess[str]:
+        for folder in (calls, scripts):
+            for path in folder.iterdir():
+                path.unlink()
+        (work / "my-series.tsv").write_text(text)
+        return subprocess.run(
+            [str(ROOT / "scripts/submit-series.sh"), *arguments],
+            env={**sherlock, **variables}, cwd=work, capture_output=True, text=True,
+        )  # fmt: skip
+
+    def submitted() -> list[tuple[list[str], str]]:
+        return [
+            ((calls / str(n)).read_text().splitlines(), (scripts / str(n)).read_text())
+            for n in range(1, len(list(calls.iterdir())) + 1)
+        ]
+
+    # A header, comments, blank lines and Windows line endings are skipped; each run keeps its
+    # own name, and the arguments after the file reach every run.
+    text = (
+        "workflow\tsample_sheet\n# Maize first\nrna-seq\tZea_mays/rna.tsv\r\n\n"
+        "tss-seq\ttss sheet.tsv\n"
+    )
+    logs = str(work / "logs")
+    result = series(text, "my-series.tsv", "-T", "01:00:00", "-L", logs, "-R", "/refs")
+    assert result.returncode == 0, result
+    assert "Queued 2 runs in serial group my-series" in result.stdout, result.stdout
+    runs = submitted()
+    assert len(runs) == 2, runs
+    for (options, script), workflow, name in zip(
+        runs,
+        ("rna-seq", "tss-seq"),
+        ("genesis-Zea_mays-rna", f"genesis-{work.name}-tss sheet"),
+        strict=True,
+    ):
+        for option in [
+            "--job-name=genesis-serial-my-series",
+            "--dependency=singleton",
+            f"--comment={name}",
+            f"--output={logs}/{name}-%j.out",
+            "--time=01:00:00",
+            "--partition=normal",
+        ]:
+            assert option in options, (option, options)
+        assert f"--workflow {workflow}" in script and "-R /refs" in script, script
+    assert "Zea_mays/rna.tsv" in runs[0][1] and "tss\\ sheet.tsv" in runs[1][1], runs
+
+    # -S names the group.
+    result = series("rna-seq\tZea_mays/rna.tsv\n", "-S", "maize", "my-series.tsv", "-L", logs)
+    assert result.returncode == 0, result
+    assert "--job-name=genesis-serial-maize" in submitted()[0][0], submitted()
+
+    # A dry run checks and prints, and queues nothing.
+    result = series(text, "--dry-run", "my-series.tsv")
+    assert result.returncode == 0 and not submitted(), result
+    assert result.stdout.count("submit-pipeline.sh -S my-series") == 2, result.stdout
+
+    # Every problem is reported, with its line, and nothing is queued.
+    result = series(
+        "rna-seq\tZea_mays/rna.tsv\nrna-sequencing\tZea_mays/rna.tsv\n"
+        "tss-seq\tmissing.tsv\nonly-one-column\n",
+        "my-series.tsv",
+    )
+    assert result.returncode == 2 and not submitted(), result
+    for problem in [
+        "my-series.tsv:2: unknown workflow: rna-sequencing",
+        "my-series.tsv:3: sample sheet not found: missing.tsv",
+        "my-series.tsv:4: expected workflow<TAB>sample_sheet",
+        "3 problem(s)",
+    ]:
+        assert problem in result.stderr, (problem, result.stderr)
+    for arguments, message in [
+        (("my-series.tsv", "-n", "same-name"), "cannot be passed to every run"),
+        (("-S", "two words", "my-series.tsv"), "Serial group"),
+        (("missing-series.tsv",), "Series file not found"),
+    ]:
+        result = series(text, *arguments)
+        assert result.returncode == 2 and message in result.stderr, (arguments, result)
+        assert not submitted(), arguments
+    result = series("# nothing yet\n", "my-series.tsv")
+    assert result.returncode == 2 and "No runs" in result.stderr, result
+
+    # A failed submission stops the series and says which runs are queued.
+    result = series(text, "my-series.tsv", "-L", logs, FAIL_AT="2")
+    assert result.returncode == 1 and len(submitted()) == 1, result
+    assert "Submitting run 2 of 2 failed; runs 1 to 1 are queued" in result.stderr, result.stderr
 
 
 def check_shim_descriptors(work: Path, shim: Path) -> None:
@@ -586,6 +707,7 @@ def main() -> None:
             check_default_references(folder / "references")
             check_pipeline_references(folder / "pipeline")
             check_submit_pipeline(folder / "submit")
+            check_submit_series(folder / "series")
         for profile, executor, runtime in [
             ("local,docker", "local", "docker"),
             ("sherlock", "slurm", "apptainer"),
@@ -668,8 +790,8 @@ def main() -> None:
         assert str(shim) not in path.split(":") and str(folder) in path.split(":"), path
         check_shim_descriptors(folder / "descriptors", shim)
     print(
-        "PASS: default profile and references per host, pipeline submission, ten parsed"
-        " profiles, podman-hpc shim, resource summary"
+        "PASS: default profile and references per host, pipeline and series submission, ten"
+        " parsed profiles, podman-hpc shim, resource summary"
     )
 
 

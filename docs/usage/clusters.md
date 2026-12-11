@@ -55,6 +55,35 @@ creates it if missing. Put each sheet's FASTAs and annotations there before a ru
 in `conf/sites/` show these settings; copy one outside the checkout and pass it with
 `-c /path/site.config`.
 
+## Queue runs one at a time
+
+To run many sheets without running them all at once, list them in a tab-separated file, one
+`workflow<TAB>sample_sheet` per line (an optional `workflow<TAB>sample_sheet` header, blank lines
+and `#` comments are skipped), and queue them as a series:
+
+```bash
+pixi run submit-series --dry-run series.tsv   # check every line and show the commands
+pixi run submit-series series.tsv -T 1-00:00:00 -P /path/runs
+```
+
+`scripts/submit-series.sh` checks the whole file, then submits each run with
+`submit-pipeline --serial GROUP` (the group defaults to the file's basename; `-S` sets it), passing
+any arguments after the file to every run. The manager jobs share the Slurm name
+`genesis-serial-GROUP` and Slurm's `singleton` dependency, so only one runs at a time: when it ends,
+whether it succeeded, failed, ran out of walltime or was cancelled, the next one queued becomes
+eligible and waits in the queue like any other job. Runs start in priority order, which on
+Perlmutter and Sherlock follows submission order. Each run keeps its own log name, and its name is
+the job's comment (Perlmutter's `sacct` does not keep comments, so for a finished job look at its
+log name):
+
+```bash
+squeue --me -n genesis-serial-series -o '%i %k %T %r'   # the waiting runs show reason Dependency
+```
+
+Add runs to a group at any time, with another series or `submit-pipeline -S GROUP`; cancel a waiting
+one with `scancel`. A run stopped by its walltime is not resubmitted: submit it again, with
+`-resume`, to continue it at the end of the line.
+
 ## Perlmutter (NERSC)
 
 ```bash
