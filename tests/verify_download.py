@@ -14,6 +14,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -209,11 +210,12 @@ def run_harness(
     settings: str = "",
     *,
     resume: bool = False,
+    resume_suffix: str = "-resume",
 ) -> int:
     """Run the harness on samples in folder, with extra Nextflow settings if given. A resumed
-    run reuses the folder's sheet and settings, and writes its trace and logs with a -resume
-    suffix (trace-resume.tsv)."""
-    suffix = "-resume" if resume else ""
+    run reuses the folder's sheet and settings, and writes its trace and logs with a suffix,
+    -resume unless given (trace-resume.tsv)."""
+    suffix = resume_suffix if resume else ""
     sheet = folder / "samples.tsv"
     limits = folder / "limits.config"
     if not resume:
@@ -290,6 +292,12 @@ def task_folders(folder: Path, trace: str = "trace.tsv") -> dict[tuple[str, str]
         key = (process.removeprefix("DOWNLOAD:"), tag.strip("()"))
         tasks.setdefault(key, []).append(path)
     return tasks
+
+
+def trace_hashes(folder: Path, trace: str) -> dict[str, str]:
+    """Each task's hash in a trace (the last attempt's), by its name."""
+    with (folder / trace).open() as stream:
+        return {row["name"]: row["hash"] for row in csv.DictReader(stream, delimiter="\t")}
 
 
 def main() -> None:
@@ -534,6 +542,20 @@ def check_failure(work: Path, tools: Path, root: Path, base: str) -> None:
         "broken": f"Download failed: read1: {url} is not a complete gzip file\n",
         "unreachable": f"Download failed: read1: {unreachable}: curl: (7) ",
     }
+
+    def stale(sample_id: str) -> list[str]:
+        """The sample's published failure reason and error log, those that exist."""
+        return [
+            name
+            for name in (f"{sample_id}.failure-reason.txt", f"{sample_id}.download-errors.log")
+            if (published / sample_id / name).exists()
+        ]
+
+    def stamp(sample_id: str) -> str | None:
+        """The timestamp of the last run in which the sample's download failed, if any."""
+        path = published / sample_id / f"{sample_id}.download-last-failure.txt"
+        return path.read_text().strip() if path.exists() else None
+
     log = (folder / "nextflow.log").read_text()
     for sample_id, reason in reasons.items():
         text = (published / sample_id / f"{sample_id}.failure-reason.txt").read_text()
@@ -542,14 +564,18 @@ def check_failure(work: Path, tools: Path, root: Path, base: str) -> None:
         assert reason.strip() in errors, errors
         assert f"{sample_id}: skipped: {text.strip()}" in log, log[-3000:]
         assert not list((published / sample_id).glob("*.fastq*")), sample_id
+        assert re.fullmatch(r"\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d", stamp(sample_id) or ""), sample_id
     assert "url-fetch: " + unreachable + ": curl: (7)" in errors, errors
     downloads = (folder / "published" / "downloads.tsv").read_text()
     assert downloads == "fine\tfine.read1.fastq.gz\n", downloads
     assert not list((published / "fine").glob("*fail*")), list((published / "fine").iterdir())
+    first_failure = stamp("broken")
 
     # Resumed with the corrupt file fixed: both skipped samples are fetched again, and the fine
-    # one is not.
+    # one is not. unreachable's stamp is removed, as for a failure published before failures were
+    # stamped: it is still fetched again, rather than its failure taken from the cache.
     publish(root, base, url, gzip.compress(ena_fastq(run, 1, reads("fixed")).encode(), mtime=0))
+    (published / "unreachable" / "unreachable.download-last-failure.txt").unlink()
     assert run_harness(folder, tools, base, samples, resume=True) == 0, folder
     with (folder / "trace-resume.tsv").open() as stream:
         statuses = {row["name"]: row["status"] for row in csv.DictReader(stream, delimiter="\t")}
@@ -557,9 +583,31 @@ def check_failure(work: Path, tools: Path, root: Path, base: str) -> None:
     assert statuses["DOWNLOAD:DOWNLOAD_SRA (broken)"] == "CACHED", statuses
     assert statuses["DOWNLOAD:DOWNLOAD_URLS (broken)"] == "COMPLETED", statuses
     assert statuses["DOWNLOAD:DOWNLOAD_URLS (unreachable)"] == "COMPLETED", statuses
-    assert not list((published / "broken").glob("*fail*")), list((published / "broken").iterdir())
-    assert not (published / "broken" / "broken.download-errors.log").exists()
+    # The fetched sample loses its stale failure files but keeps its stamp; the one that failed
+    # again is stamped with this run.
+    assert not stale("broken") and stamp("broken") == first_failure, list(
+        (published / "broken").iterdir()
+    )
     assert (published / "unreachable" / "unreachable.failure-reason.txt").exists()
+    second_failure = stamp("unreachable")
+    assert second_failure not in (None, first_failure), second_failure
+    downloads = (folder / "published" / "downloads.tsv").read_text()
+    assert downloads == "broken\tbroken.read1.fastq.gz\nfine\tfine.read1.fastq.gz\n", downloads
+    fetched_task = trace_hashes(folder, "trace-resume.tsv")["DOWNLOAD:DOWNLOAD_URLS (broken)"]
+
+    # Resumed again: the sample fetched after failing stays fetched, from the run that fetched
+    # it, rather than its first run's failure; the one that failed twice is fetched again.
+    assert run_harness(folder, tools, base, samples, resume=True, resume_suffix="-resume2") == 0
+    with (folder / "trace-resume2.tsv").open() as stream:
+        rows = {row["name"]: row for row in csv.DictReader(stream, delimiter="\t")}
+    broken = rows["DOWNLOAD:DOWNLOAD_URLS (broken)"]
+    assert broken["status"] == "CACHED" and broken["hash"] == fetched_task, (broken, fetched_task)
+    assert rows["DOWNLOAD:DOWNLOAD_URLS (unreachable)"]["status"] == "COMPLETED", rows
+    assert not stale("broken") and stamp("broken") == first_failure, list(
+        (published / "broken").iterdir()
+    )
+    assert "broken: skipped" not in (folder / "nextflow-resume2.log").read_text()
+    assert stamp("unreachable") not in (None, first_failure, second_failure), stamp("unreachable")
     downloads = (folder / "published" / "downloads.tsv").read_text()
     assert downloads == "broken\tbroken.read1.fastq.gz\nfine\tfine.read1.fastq.gz\n", downloads
 

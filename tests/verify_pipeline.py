@@ -910,6 +910,7 @@ def check_download_failures(work: Path, base_url: str) -> None:
         assert expected.strip() in (published / "bad_control.download-errors.log").read_text()
         assert sorted(path.name for path in published.iterdir()) == [
             "bad_control.download-errors.log",
+            "bad_control.download-last-failure.txt",
             "bad_control.failure-reason.txt",
         ], list(published.iterdir())
         log = (case / "nextflow-run.log").read_text()

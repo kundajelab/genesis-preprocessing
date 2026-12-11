@@ -19,11 +19,42 @@ def downloadFailureFiles(meta) {
      reason: file("${folder}/${meta.id}.failure-reason.txt")]
 }
 
+// A sample's SAMPLE.download-last-failure.txt: the timestamp of the last run in which its download
+// failed, as in that run's trace file names. The manager writes it, not the task, so the task's
+// script, and with it the task's cache key, stays the same from run to run. It is kept once the
+// sample is fetched.
+def downloadFailureStamp(meta) {
+    file("${params.publish_base}/output/${meta.species}/${meta.id}/${meta.id}.download-last-failure.txt")
+}
+
+def stampDownloadFailure(meta, timestamp = params.trace_timestamp) {
+    def stamp = downloadFailureStamp(meta)
+    stamp.parent.mkdirs()
+    stamp.text = "${timestamp}\n"
+}
+
+// DOWNLOAD_URLS's rerun key for a sample: '-' until its download fails, then the timestamp of the
+// last run in which it failed. A run's key is never the timestamp it stamps on a failure, so each
+// failure gives the next run a key no task has had, and the sample is fetched again rather than
+// its cached failure reused; a fetch leaves the key as it was, so later runs reuse that fetch,
+// never an earlier failure.
+def downloadRerunKey(meta) {
+    def stamp = downloadFailureStamp(meta)
+    def errors = downloadFailureFiles(meta).log
+    if (!stamp.exists() && errors.exists()) {
+        // A failure published before failures were stamped: stamp it with when it was published,
+        // in an earlier run, so it is fetched again under a key of its own.
+        stampDownloadFailure(meta, new Date(errors.lastModified()).format('yyyy-MM-dd_HH-mm-ss'))
+    }
+    return stamp.exists() ? stamp.text.trim() : '-'
+}
+
 // Each sample's raw reads, one sample per task: from its SRA run when its URLs are ENA's FASTQs
 // of one whole run (DOWNLOAD_SRA), otherwise, or when that run is unavailable, from its URLs
 // (DOWNLOAD_URLS). Each fallback is logged with its reason. A sample DOWNLOAD_URLS cannot fetch is
-// skipped, with a warning: it has no downloads, only its failure reason (failures). On -resume it
-// is fetched again, and once it is, its stale failure files are deleted.
+// skipped, with a warning: it has no downloads, only its failure reason (failures), and the run's
+// timestamp is stamped beside them. On -resume it is fetched again, and once it is, its stale
+// failure files are deleted; the stamp stays, so later runs keep that fetch.
 workflow DOWNLOAD {
     take:
     samples  // one sample's meta map per item
@@ -46,12 +77,11 @@ workflow DOWNLOAD {
         log.warn("${meta.id}: SRA run ${sraRun(meta)} unavailable (${reason}); downloading its FASTQs from their URLs")
         meta
     }
-    // A sample that failed in an earlier run gets this run's timestamp in its inputs, a new cache
-    // key, so it is fetched again rather than its cached failure reused.
-    DOWNLOAD_URLS(sources.urls.mix(fallbacks).map { meta ->
-        tuple(meta, downloadFailureFiles(meta).log.exists() ? params.trace_timestamp : '-')
-    })
+    // The rerun key in its inputs gives a sample that failed in an earlier run a new cache key,
+    // so it is fetched again.
+    DOWNLOAD_URLS(sources.urls.mix(fallbacks).map { meta -> tuple(meta, downloadRerunKey(meta)) })
     DOWNLOAD_URLS.out.failure.subscribe { meta, reason ->
+        stampDownloadFailure(meta)
         log.warn("${meta.id}: skipped: ${reason.text.trim()}; see ${meta.id}.failure-reason.txt " +
                  "and ${meta.id}.download-errors.log")
     }
