@@ -42,6 +42,8 @@ ARGS:
         The jobs share the Slurm name genesis-serial-GROUP (squeue --me -n genesis-serial-GROUP);
         the run's own name (-J) labels its log and is the job's comment (squeue -o '%i %k %T').
         GROUP: letters, digits, '.', '_' or '-'. See scripts/submit-series.sh to queue a list.
+        Waiting jobs start in priority order, which matches submission order for identical jobs,
+        but backfill or priority changes could reorder them.
 EOF
 }
 
