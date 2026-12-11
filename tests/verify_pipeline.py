@@ -769,9 +769,10 @@ def check_resume(work: Path, sheet: Path, *, docker: bool) -> None:
     assert len(downloads) == 5 and all(row["status"] == "CACHED" for row in downloads)
     multiqc_before = {
         str(path.relative_to(work / "published")): hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in (work / "published/samples/output/multiqc").rglob("*")
+        for path in (run_folder(work) / "output/multiqc").rglob("*")
         if path.is_file()
     }
+    assert multiqc_before, run_folder(work) / "output/multiqc"
     assert run_pipeline(work, sheet, docker=docker, resume=True, suffix="stable").returncode == 0
     rows = trace_rows(work, "stable")
     for process in (
@@ -785,7 +786,7 @@ def check_resume(work: Path, sheet: Path, *, docker: bool) -> None:
         assert tasks and all(row["status"] == "CACHED" for row in tasks), tasks
     assert multiqc_before == {
         str(path.relative_to(work / "published")): hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in (work / "published/samples/output/multiqc").rglob("*")
+        for path in (run_folder(work) / "output/multiqc").rglob("*")
         if path.is_file()
     }
     assert before == {path: (path.stat().st_mtime_ns, path.read_bytes()) for path in before}
@@ -860,7 +861,10 @@ def check_failures(work: Path, sheet: Path) -> None:
 
 
 def check_download_failures(work: Path, base_url: str) -> None:
-    """Empty or corrupt raw libraries must fail before reaching FastQC or alignment."""
+    """Empty or corrupt raw libraries never reach FastQC or alignment: on the last attempt the
+    sample is skipped, with its one-line reason and its log published, and the run goes on. A
+    treatment of the skipped control is aligned but gets no peaks, with a warning, and MultiQC
+    reports the samples that were downloaded."""
     for name, contents in {
         "empty": gzip.compress(b"", mtime=0),
         "corrupt": b"\x1f\x8b\x08\x00truncated",
@@ -872,28 +876,57 @@ def check_download_failures(work: Path, base_url: str) -> None:
         (case / "references").symlink_to(work / "references", target_is_directory=True)
         shutil.copyfile(work / "limits.config", case / "limits.config")
         sheet = case / "samples.tsv"
-        write_sheet(
-            sheet,
-            [
+        shared = {"species": "Plant_SE", "read2_url": "-", "reference_fasta": "se.fa.gz"}
+        url = f"{base_url}/{raw.name}"
+        rows = [{"sample_id": "bad_control", "read1_url": url, "control_sample": "-", **shared}]
+        # One case is enough for the treatment, which takes the longest.
+        if name == "corrupt":
+            rows.append(
                 {
-                    "sample_id": "bad_control",
-                    "species": "Plant_SE",
-                    "read1_url": f"{base_url}/{raw.name}",
-                    "read2_url": "-",
-                    "control_sample": "-",
-                    "reference_fasta": "se.fa.gz",
+                    "sample_id": "orphan",
+                    "read1_url": f"{base_url}/se_control/reads.fastq.gz",
+                    "control_sample": "bad_control",
+                    **shared,
                 }
-            ],
-        )
-        assert run_pipeline(case, sheet, docker=True, expect_failure=True).returncode != 0
+            )
+        write_sheet(sheet, rows)
+        assert run_pipeline(case, sheet, docker=True).returncode == 0
         rows = trace_rows(case)
-        assert any(
-            row["name"].startswith("DOWNLOAD:DOWNLOAD_URLS ") and row["status"] == "FAILED"
+        statuses = [row["status"] for row in rows if row["name"].endswith(" (bad_control)")]
+        assert statuses == ["FAILED", "FAILED", "COMPLETED"], rows
+        assert not any(
+            row["name"].split(" ")[0] in {"FASTQC", "BWA_MEM3_ALIGN"}
+            and row["name"].endswith(" (bad_control)")
             for row in rows
         ), rows
-        assert not any(row["name"].split(" ")[0] in {"FASTQC", "BWA_MEM3_ALIGN"} for row in rows), (
-            rows
+        published = run_folder(case) / "output" / "Plant_SE" / "bad_control"
+        reason = (published / "bad_control.failure-reason.txt").read_text()
+        expected = (
+            "Download failed: read1 has 0 lines, not whole FASTQ records\n"
+            if name == "empty"
+            else f"Download failed: read1: {url} is not a complete gzip file\n"
         )
+        assert reason == expected, reason
+        assert expected.strip() in (published / "bad_control.download-errors.log").read_text()
+        assert sorted(path.name for path in published.iterdir()) == [
+            "bad_control.download-errors.log",
+            "bad_control.download-last-failure.txt",
+            "bad_control.failure-reason.txt",
+        ], list(published.iterdir())
+        log = (case / "nextflow-run.log").read_text()
+        assert f"bad_control: skipped: {reason.strip()}" in log, log[-3000:]
+        names = {row["name"].split(" ")[0] for row in rows}
+        if name == "corrupt":
+            assert "orphan: no peaks called: its control bad_control was skipped" in log
+            assert "CALL_PEAKS" not in names and "BWA_MEM3_ALIGN" in names, names
+            provenance = json.loads(
+                (
+                    run_folder(case) / "output/multiqc/multiqc_data/genesis_provenance.json"
+                ).read_text()
+            )
+            assert [sample["id"] for sample in provenance["samples"]] == ["orphan"], provenance
+        else:
+            assert "MULTIQC" not in names, names
         assert raw.read_bytes() == contents
 
 
@@ -1264,12 +1297,11 @@ def main() -> None:
                             sys.executable,
                             str(ROOT / "tests/verify_multiqc.py"),
                             "--source",
-                            str(work / "published/samples/output"),
+                            str(run_folder(work) / "output"),
                             "--manifest",
                             str(
-                                work
-                                / "published/samples/output/multiqc/multiqc_data"
-                                / "genesis_provenance.json"
+                                run_folder(work)
+                                / "output/multiqc/multiqc_data/genesis_provenance.json"
                             ),
                             "--work",
                             str(work / "multiqc-cases"),

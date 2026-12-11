@@ -56,6 +56,13 @@
           "format": "uri",
           "default": "https://locate.ncbi.nlm.nih.gov/sdl/2/retrieve?location=s3.us-east-1&acc=",
           "description": "NCBI's SRA locator, followed by a run accession; DOWNLOAD fetches ENA runs' .sra files from AWS where it finds them."
+        },
+        "url_alternatives": {
+          "type": "string",
+          "pattern": "^[^=,\\s]+=[^,\\s]+(,[^=,\\s]+=[^,\\s]+)*$",
+          "default": "https://download.cncb.ac.cn/=ftp://download.cncb.ac.cn/,https://download.big.ac.cn/=ftp://download.big.ac.cn/",
+          "errorMessage": "Parameter --url_alternatives must be comma-separated PREFIX=ALTERNATIVE pairs",
+          "description": "Comma-separated PREFIX=ALTERNATIVE pairs: DOWNLOAD fetches a URL beginning with PREFIX with ALTERNATIVE in its place when the URL fails, e.g. CNCB's FTP server when its HTTPS one is down."
         }
       }
     },

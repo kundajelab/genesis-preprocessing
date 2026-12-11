@@ -1,5 +1,5 @@
 [workspace]
-name = "genesis"
+name = "genesis-preprocessing"
 version = "0.1.0"
 channels = ["conda-forge", "bioconda"]
 platforms = [

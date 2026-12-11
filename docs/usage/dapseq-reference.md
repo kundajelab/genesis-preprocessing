@@ -156,7 +156,23 @@ fetched from its URLs instead, with a warning and the reason in the run's log;
 any other conversion failure stops the run. `DOWNLOAD_URLS` fetches those samples,
 and all others, from their URLs as given, up to eight samples at once, since ENA
 refuses clients with too many connections; mates with matching basenames are fine.
-`--sra_locate_url` sets NCBI's locator.
+`--sra_locate_url` sets NCBI's locator. A URL that fails is fetched from its alternatives in
+`--url_alternatives`, comma-separated `PREFIX=ALTERNATIVE` pairs; by default CNCB's FTP server
+for its HTTPS one (`download.cncb.ac.cn` and `download.big.ac.cn`), the same files. A mate's URLs
+are tried in turn, in rounds, for up to an hour without progress per attempt, so a server that
+recovers is used again; a transfer that drops or crawls (under 256 KB/s for 5 minutes) is
+resumed where it stopped.
+
+A sample that still cannot be fetched on its last attempt (the server is unreachable, or the
+file is not a complete gzip file of whole FASTQ records) is skipped rather than stopping the run:
+the run's log warns, and the sample's output folder holds only `SAMPLE.failure-reason.txt`, one
+line starting `Download failed:`, `SAMPLE.download-errors.log`, every failed try, and
+`SAMPLE.download-last-failure.txt`, the timestamp of the run that failed (as in its trace file
+names). A treatment whose control was skipped gets no peaks, with a warning, and MultiQC reports
+only the samples downloaded. On `-resume`, skipped samples are fetched again; once one is, the
+reason and the log are deleted. The timestamp file stays: later runs read it to reuse that
+download rather than the cached failure, so keep it with the sample's outputs. A local failure (a
+file that could not be written) still stops the run.
 
 ## Analysis choices
 
