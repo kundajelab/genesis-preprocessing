@@ -6,6 +6,7 @@ import argparse
 import csv
 import functools
 import gzip
+import json
 import os
 import random
 import shutil
@@ -403,7 +404,17 @@ def check_atac_cuts() -> None:
 
 
 def check_cut_sites(work: Path) -> None:
-    """Each usable read of the real-tool run gives one cut, where expected_cut puts it."""
+    """Each usable read gives one cut in the bigWig, where expected_cut puts it."""
+    images = dict(
+        line.split("=", 1)
+        for line in (ROOT / "conf/genesis-images.lock").read_text().splitlines()
+        if "=" in line
+    )
+    dump_bigwig = (
+        "import json, sys, pyBigWig; bw = pyBigWig.open(sys.argv[1]); "
+        "print(json.dumps([[c, s, e, v] "
+        "for c in bw.chroms() for s, e, v in (bw.intervals(c) or ())]))"
+    )
     tasks = [row for row in trace_rows(work) if row["name"].startswith("ATAC_TRACKS ")]
     assert len(tasks) == 3, tasks
     for row in tasks:
@@ -416,9 +427,37 @@ def check_cut_sites(work: Path) -> None:
                 cut = expected_cut(read)
                 if 0 <= cut < lengths[read.reference_name]:
                     expected[(read.reference_name, cut)] += 1
-        (bam,) = folder.glob("*.cuts.bam")
-        with pysam.AlignmentFile(str(bam)) as stream:
-            cuts = Counter((read.reference_name, read.reference_start) for read in stream)
+        assert not list(folder.glob("*.cuts.bam*")), list(folder.glob("*.cuts.bam*"))
+        (bigwig,) = folder.glob("*.cuts.counts.bw")
+        result = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--user",
+                f"{os.getuid()}:{os.getgid()}",
+                "--network",
+                "none",
+                "-v",
+                f"{work}:{work}:ro",
+                images["GENESIS_DEEPTOOLS_IMAGE"],
+                "python",
+                "-c",
+                dump_bigwig,
+                str(bigwig),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        cuts: Counter[tuple[str, int]] = Counter()
+        for contig, start, end, value in json.loads(result.stdout):
+            count = int(value)
+            assert value == count and count >= 0, (contig, start, end, value)
+            if count == 0:
+                continue
+            for position in range(start, end):
+                cuts[(contig, position)] += count
         assert expected and cuts == expected, row["name"]
 
 

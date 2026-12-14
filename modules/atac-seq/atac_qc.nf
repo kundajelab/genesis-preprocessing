@@ -28,6 +28,7 @@ process ATAC_QC {
     computeMatrix reference-point -S '${cuts}' -R '${genes}' --referencePoint TSS -b 2000 -a 2000 \\
         --binSize 1 --missingDataAsZero -p ${task.cpus} -o tss.matrix.gz
     plotProfile -m tss.matrix.gz -o '${meta.id}.tss.png' --outFileNameData '${meta.id}.tss.profile.tab'
+    rm tss.matrix.gz
     tss=\$(awk 'END {
         for (i = 3; i < 103; i++) flank += \$i
         for (i = NF - 99; i <= NF; i++) flank += \$i

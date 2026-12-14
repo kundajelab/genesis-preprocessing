@@ -258,8 +258,8 @@ independently. Mean RPKM is the length-weighted average of deepTools' RPKM
 bedGraph over each peak, including uncovered bases as zero. Both score files
 preserve the narrowPeak rows and append one value. Mean coverage RPKM is a
 coverage statistic and differs from read-end RPM divided by peak length in kb.
-A single `QUANTIFY` task reads the BAM with pysam and the bedGraph directly,
-with no SAM or BED intermediates; overlaps follow `bedtools intersect` (at least
+A single `QUANTIFY` task reads the BAM with pysam and the bgzipped bedGraph
+directly, with no SAM or BED intermediates; overlaps follow `bedtools intersect` (at least
 one shared base). The standalone `genesis-tools peak-rpm` command also supports
 explicit NH fractional weighting when input alignments have valid NH tags.
 
