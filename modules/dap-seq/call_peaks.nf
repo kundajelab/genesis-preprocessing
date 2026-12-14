@@ -13,8 +13,11 @@ process CALL_PEAKS {
     cpus 4
     // On Perlmutter, 73 Sorghum samples (2.0-30.6 GB of treatment plus control BAMs, all with the
     // same 1.8 GB control) peaked at about 0.34 GB plus 0.25 per GB of BAMs, and all within 1.06 GB
-    // plus 0.30 per GB; the largest peaked at 9.0 GB. Allow 1.5 GB plus 0.30 per GB.
-    memory { oomMemoryOf(task, 1.5.GB + 1.B * (0.30 * (bam.size() + control_bam.size())).toLong()) }
+    // plus 0.30 per GB; the largest peaked at 9.0 GB. A later sample of 9.5 GB ran out of memory at
+    // that and peaked at 5.0 GB on its retry, 0.36 per GB over 1.5. Allow 2.5 GB plus 0.35 per GB,
+    // which Perlmutter's shared QOS charges no more than the 4 CPUs (7.4 GB, with the profile's
+    // 512 MB) up to 12 GB of BAMs.
+    memory { oomMemoryOf(task, 2.5.GB + 1.B * (0.35 * (bam.size() + control_bam.size())).toLong()) }
     // They took 8-78 seconds, at most 8.6 seconds per GB of BAMs. Allow 10 minutes plus 30 seconds
     // per GB.
     time { retryTimeOf(task, 10.min + 30.s * (bam.size() + control_bam.size()) / 1e9) }

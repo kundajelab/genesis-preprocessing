@@ -3,8 +3,13 @@ include { oomMemoryOf ; retryTimeOf ; retryErrorStrategy } from '../common/retry
 
 process ATAC_FILTER {
     cpus 2
-    // samtools sort uses 512 MB per thread, and GNU sort another 512 MB.
-    memory { oomMemoryOf(task, 1.5.GB + 512.MB * task.cpus) }
+    // samtools sort uses 512 MB per thread, and GNU sort another 512 MB, but the collate pipeline
+    // also grows with the BAM. On Perlmutter, of 961 Arabidopsis BAMs at 2.5 GB, none under 1.5 GB
+    // ran out of memory and 86 over it did (a third of those of 2.5-5 GB, 18 of 19 over 6 GB); at
+    // 5 GB, none of 61 BAMs of 1.5-8 GB did. Allow 3 GB plus 0.5 per GB of BAM, which Perlmutter's
+    // shared QOS charges no more than the 2 CPUs (3.7 GB, with the profile's 512 MB) up to 0.4 GB
+    // of BAM, most samples.
+    memory { oomMemoryOf(task, 2.GB + 512.MB * task.cpus + 1.B * (0.5 * bam.size()).toLong()) }
     // On Perlmutter, 24 Sorghum BAMs of 0.7-23.5 GB took at most 0.11 hours per GB (48 minutes for
     // 7.6 GB; 63 for the largest). Allow 15 minutes plus 0.15 hours per GB.
     time { retryTimeOf(task, 15.min + 0.15.h * bam.size() / 1e9) }
@@ -70,10 +75,15 @@ process ATAC_FILTER {
                 (distinct ? one / distinct : "NA"), (two ? one / two : "NA")
         }' > '${meta.id}.complexity.tsv'
     samtools view -@ ${task.cpus} -b -F 1024 -o '${meta.id}.usable.bam' filtered.bam
+    # Work folders stay on scratch until the run is cleaned up; the filtered BAM is larger than the
+    # usable one and no longer needed.
+    rm filtered.bam
     samtools index -@ ${task.cpus} '${meta.id}.usable.bam'
     samtools flagstat -@ ${task.cpus} '${meta.id}.usable.bam' > '${meta.id}.usable.flagstat.txt'
     samtools view -@ ${task.cpus} -f 66 '${meta.id}.usable.bam' | ${spans} | bgzip -@ ${task.cpus} > '${meta.id}.fragments.bed.gz'
     tabix -p bed '${meta.id}.fragments.bed.gz'
+    # collate deletes its own temporary files (except when killed), leaving the empty folder.
+    rm -r "\$TMPDIR"
     """
     stub:
     """

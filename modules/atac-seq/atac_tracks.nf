@@ -35,9 +35,12 @@ process ATAC_TRACKS {
     mkdir -p "\$MPLCONFIGDIR" "\$TMPDIR"
     alignmentSieve -b '${bam}' -o shifted.unsorted.bam --ATACshift -p ${task.cpus}
     samtools sort -@ ${task.cpus} -m 512M -o shifted.bam shifted.unsorted.bam
+    rm shifted.unsorted.bam
     samtools index -@ ${task.cpus} shifted.bam
     bamCoverage -b shifted.bam -o '${meta.id}.cuts.counts.bw' --binSize 1 --Offset 1 \\
         --normalizeUsing None -p ${task.cpus}
+    # Work folders stay on scratch until the run is cleaned up; only the bigWig is needed.
+    rm shifted.bam shifted.bam.bai
     """
     stub:
     """

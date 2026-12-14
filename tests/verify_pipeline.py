@@ -555,7 +555,7 @@ def check_outputs(work: Path, *, docker: bool) -> None:
     published = run_folder(work) / "output"
     for path in published.rglob("*"):
         assert not path.name.endswith(
-            (".fastq", ".fastq.gz", ".bam", ".bai", ".sam", ".bedGraph")
+            (".fastq", ".fastq.gz", ".bam", ".bai", ".sam", ".bedGraph", ".bedGraph.gz")
         ), path
         assert path.name not in (
             "quantification.json",

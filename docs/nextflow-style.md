@@ -45,9 +45,9 @@ The DAP scaffold follows igvf_pseudobulking_pipeline:
   .python-version before dependency installation to select the Python version.
 - `conf/genesis-images.lock` records public image pins for nf-dotenv.
 
-QUANTIFY (genesis_tools) reads the BAM with pysam and the RPKM bedGraph in one
-pass each, with no intermediate files, and publishes the two score files. The
-standalone peak-rpm and peak-rpkm commands use the same code.
+QUANTIFY (genesis_tools) reads the BAM with pysam and the bgzipped RPKM bedGraph
+in one pass each, with no intermediate files, and publishes the two score files.
+The standalone peak-rpm and peak-rpkm commands use the same code.
 
 ## Build and check changes
 
