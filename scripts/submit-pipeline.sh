@@ -10,6 +10,9 @@ memory="8G"
 log_dir="$HOME/logs/genesis"
 job_name=""
 serial=""
+node=false
+resources_given=false
+resubmit=1
 
 function usage {
     cat << EOF
@@ -21,8 +24,10 @@ of on the login node; it then submits each task as its own job. Returns once the
   -p, -w, -R, -P, -n, --workflow, the sample sheet, then Nextflow arguments such as -resume.
 * The job runs from the current folder, so relative paths work as with run-pipeline.sh.
 * The walltime caps the whole run. A resubmitted run resumes where the last one stopped.
-* A run that finishes is summarized in resources_TIMESTAMP.tsv beside its trace files, with its
-  trace files' timestamp (scripts/summarize-resources.sh).
+* A run that succeeds is summarized in resources_TIMESTAMP.tsv beside its trace files, and its
+  work folder deleted (run-pipeline.sh --no-clean-work keeps it).
+* run-pipeline.sh runs a sheet of more than 1000 samples in chunks, one after another, so that
+  scratch holds one chunk's work at a time (its --chunk-size sets another size; 0, none).
 
 ARGS:
     -h|--help: Show this message and exit.
@@ -44,6 +49,15 @@ ARGS:
         GROUP: letters, digits, '.', '_' or '-'. See scripts/submit-series.sh to queue a list.
         Waiting jobs start in priority order, which matches submission order for identical jobs,
         but backfill or priority changes could reorder them.
+    -N|--node: Run the pipeline in one job on a whole node: Nextflow runs the tasks on the node
+        itself (the node profile, added to the run's), so none waits in the queue. -Q then sets
+        the node's QOS with nersc: regular by default; -Q preempt to run preemptibly, at a lower
+        charge; -Q debug for a trial of up to 30 minutes; not shared. With sherlock or slurm, -Q
+        sets the node's partition. Not with -C or -M.
+    --resubmit: When the job reaches its walltime with the run unfinished, submit it again, up
+        to this many times, to resume the run once the job ends: for runs longer than a job may
+        last. A preempted job always submits itself again, however many times it is preempted.
+        A run that fails, or a job cancelled, is not resubmitted. Default: $resubmit
 EOF
 }
 
@@ -63,10 +77,12 @@ while (($# >= 1)); do
             ;;
         -C | --cpus)
             cpus=$2
+            resources_given=true
             shift 2
             ;;
         -M | --mem)
             memory=$2
+            resources_given=true
             shift 2
             ;;
         -L | --log-dir)
@@ -79,6 +95,14 @@ while (($# >= 1)); do
             ;;
         -S | --serial)
             serial=$2
+            shift 2
+            ;;
+        -N | --node)
+            node=true
+            shift 1
+            ;;
+        --resubmit)
+            resubmit=$2
             shift 2
             ;;
         --)
@@ -98,9 +122,18 @@ if [[ -n $serial && ! $serial =~ ^[A-Za-z0-9._-]+$ ]]; then
     printf 'Serial group must be letters, digits, ".", "_" or "-", not: %s\n' "$serial" >&2
     exit 2
 fi
+if [[ ! $resubmit =~ ^[0-9]+$ ]]; then
+    printf 'The number of resubmissions must be a whole number, not: %s\n' "$resubmit" >&2
+    exit 2
+fi
+if $node && $resources_given; then
+    printf 'A whole-node job (-N) has all of the node: drop -C and -M.\n' >&2
+    exit 2
+fi
 
 # Read the profile and sample sheet from run-pipeline.sh's arguments, without changing them.
 profile=""
+profile_index=""
 sheet=""
 arguments=("$@")
 i=0
@@ -108,9 +141,11 @@ while ((i < ${#arguments[@]})); do
     case "${arguments[i]}" in
         -p | --profile)
             profile=${arguments[i + 1]:-}
+            profile_index=$((i + 1))
             i=$((i + 2))
             ;;
-        -w | --workspace | -R | --references | -P | --persist-dir | -n | --run-name | --workflow)
+        -w | --workspace | -R | --references | -P | --persist-dir | -n | --run-name | --workflow | \
+            --chunk-size)
             i=$((i + 2))
             ;;
         --)
@@ -129,6 +164,17 @@ done
 if [[ -z $profile ]]; then
     profile=$("$script_dir/get-default-profile.sh")
 fi
+# A whole-node run adds the node profile to the run's.
+if $node; then
+    node_profile=$profile
+    if [[ ,$profile, != *,node,* ]]; then node_profile="$profile,node"; fi
+    if [[ -n $profile_index ]]; then
+        arguments[profile_index]=$node_profile
+        set -- "${arguments[@]}"
+    else
+        set -- -p "$node_profile" "${arguments[@]}"
+    fi
+fi
 if [[ -z $job_name ]]; then
     # The sheet's folder as run-pipeline.sh names the run: a relative file's is the current one.
     folder=${sheet:-run}
@@ -143,6 +189,14 @@ site_options=()
 environment=""
 case ",$profile," in
     *,nersc,*)
+        if $node; then
+            manager_queue=${manager_queue:-regular}
+            if [[ $manager_queue == shared* || $manager_queue == workflow ]]; then
+                printf 'A whole-node job (-N) needs a QOS of whole nodes, e.g. regular, preempt\n' >&2
+                printf 'or debug, not %s.\n' "$manager_queue" >&2
+                exit 2
+            fi
+        fi
         manager_queue=${manager_queue:-shared}
         if [[ $manager_queue == workflow ]]; then
             site_options=(--qos=workflow --constraint=cron)
@@ -171,52 +225,16 @@ if ! command -v sbatch > /dev/null; then
     exit 2
 fi
 
-# Nextflow's JVM gets 3/4 of the job's memory, leaving room for the shell and pixi.
+# Nextflow's JVM gets 3/4 of the job's memory, leaving room for the shell and pixi; on a whole
+# node, 8 GB, plenty for a chunk of the default size.
 heap=""
-if [[ $memory =~ ^([0-9]+)[Gg]$ ]]; then
+if $node; then
+    heap="-Xmx8g"
+elif [[ $memory =~ ^([0-9]+)[Gg]$ ]]; then
     heap="-Xmx$((BASH_REMATCH[1] * 3 / 4 > 0 ? BASH_REMATCH[1] * 3 / 4 : 1))g"
 elif [[ $memory =~ ^([0-9]+)[Mm]?$ ]]; then
     heap="-Xmx$((BASH_REMATCH[1] * 3 / 4))m"
 fi
-
-command_line=$(printf '%q ' "$script_dir/run-pipeline.sh" "$@")
-script=$(
-    cat << EOF
-#!/usr/bin/env bash
-set -euo pipefail
-echo "Nextflow manager: job \${SLURM_JOB_ID:-?} on \$(hostname)"
-# This job's log, where Nextflow reports the run's folders for the summary below.
-log=$(printf '%q' "$log_dir/$job_name-")\${SLURM_JOB_ID:-}.out
-# Task jobs that Nextflow submits from here would inherit this job's SLURM_* settings (CPUs,
-# memory, partition). Keep only SLURM_CONF, which the Slurm commands need.
-unset \$(compgen -v SLURM_ | grep -vx SLURM_CONF) || true
-# The log is a file, so print progress lines rather than redrawing the terminal.
-export NXF_ANSI_LOG=false
-export NXF_OPTS="$heap\${NXF_OPTS:+ \$NXF_OPTS}"
-$environment
-# Slurm sends this shell SIGTERM 2 minutes before the walltime (--signal); pass it on to
-# Nextflow, which then cancels its task jobs rather than leaving them in the queue. pixi forwards
-# it to Nextflow and waits for it to finish.
-$command_line&
-pid=\$!
-trap 'kill -TERM "\$pid" 2> /dev/null || true' TERM
-status=0
-while :; do
-    wait "\$pid" && status=0 || status=\$?
-    kill -0 "\$pid" 2> /dev/null || break
-done
-# Summarize a finished run beside its trace files, in the folders Nextflow reported in this log.
-if ((status == 0)) && [[ -f \$log ]]; then
-    publish=\$(awk '\$1 == "publish_base" && \$2 == ":" {sub(/^[^:]*: /, ""); print; exit}' "\$log")
-    work=\$(awk '\$1 == "workDir" && \$2 == ":" {sub(/^[^:]*: /, ""); print; exit}' "\$log")
-    if [[ -n \$publish && -n \$work ]]; then
-        $(printf '%q' "$script_dir/summarize-resources.sh") "\$publish" "\$work" ||
-            echo "Could not summarize resources in \$publish" >&2
-    fi
-fi
-exit "\$status"
-EOF
-)
 
 # A serial group shares one Slurm name, so that singleton runs its jobs one at a time; the log
 # keeps the run's own name. In Slurm's file name patterns a literal % is %%.
@@ -228,22 +246,133 @@ if [[ -n $serial ]]; then
         "--comment=$job_name"
     )
 fi
+# A whole node, or a few CPUs for a manager that mostly waits on Slurm. Slurm warns the job
+# before its walltime, so that Nextflow can stop its tasks; on a node, with time to stop many
+# and to resubmit the job.
+warning=120
+if $node; then
+    slurm_options+=(--nodes=1 --exclusive)
+    if [[ ,$profile, != *,nersc,* ]]; then
+        # All the node's memory, which Perlmutter's whole-node QOSes give anyway.
+        slurm_options+=(--mem=0)
+    fi
+    warning=300
+else
+    slurm_options+=("--cpus-per-task=$cpus" "--mem=$memory")
+fi
+# A requeued job would run its script again under the same job ID, at most MaxBatchRequeue times
+# (5 on Perlmutter); instead, a job stopped by its walltime or preempted submits a new job, which
+# resumes the run.
+sbatch_options=(
+    "${slurm_options[@]}"
+    "--output=$log_dir/${job_name//%/%%}-%j.out"
+    "--time=$time_limit"
+    "--chdir=$PWD"
+    --no-requeue
+    "--signal=B:TERM@$warning"
+    "${site_options[@]}"
+)
+
+command_line=$(printf '%q ' "$script_dir/run-pipeline.sh" "$@")
+script=$(
+    cat << EOF
+#!/usr/bin/env bash
+set -euo pipefail
+echo "Nextflow manager: job \${SLURM_JOB_ID:-?} on \$(hostname)"
+job_id=\${SLURM_JOB_ID:-}
+# Jobs this run may still submit to resume itself when it reaches the walltime unfinished; each
+# passes on one fewer.
+resubmits=\${GENESIS_RESUBMITS:-$resubmit}
+# Task jobs that Nextflow submits from here would inherit this job's SLURM_* settings (CPUs,
+# memory, partition). Keep only SLURM_CONF, which the Slurm commands need.
+unset \$(compgen -v SLURM_ | grep -vx SLURM_CONF) || true
+# The log is a file, so print progress lines rather than redrawing the terminal.
+export NXF_ANSI_LOG=false
+export GENESIS_LOG_DIR=$(printf '%q' "$log_dir")
+if [[ -n "$heap" && " \${NXF_OPTS:-} " != *" $heap "* ]]; then
+    export NXF_OPTS="$heap\${NXF_OPTS:+ \$NXF_OPTS}"
+fi
+$environment
+# Submit this script again as a new job, which waits for this one to end and then resumes the
+# run, with this many walltime resubmissions left. No line continuations in this script: bash 4.4
+# (Perlmutter's) drops the newline of a backslash-newline in a here-document within \$(...).
+next=""
+function submit_again {
+    local options=($(printf '%q ' "${sbatch_options[@]}"))
+    # A serial group's singleton already waits for this job to end.
+    if ! [[ " \${options[*]} " == *" --dependency=singleton "* ]]; then
+        options+=("--dependency=afterany:\$job_id")
+    fi
+    next=\$(GENESIS_RESUBMITS=\$1 sbatch --parsable "\${options[@]}" "\$0")
+}
+# Slurm sets a job's preemption time when it selects the job to be preempted, then ends the job
+# after the QOS's grace time (1 minute on Perlmutter) and KillWait (30 s more).
+function is_preempted {
+    local preempt_time
+    preempt_time=\$(squeue -h -j "\$job_id" -O PreemptTime 2> /dev/null || true)
+    [[ \$preempt_time =~ [0-9]{4}-[0-9]{2}-[0-9]{2}T ]]
+}
+# Slurm sends this shell SIGTERM $warning seconds before the walltime (--signal), or when it
+# preempts or cancels the job; pass it on to run-pipeline.sh, which passes it on to Nextflow;
+# Nextflow then stops its tasks (cancelling their jobs, or on a node killing them) rather than
+# leaving them running. Each waits for the next to finish. A preempted job is submitted again at
+# once, before the grace time runs out, however many times it is preempted.
+$command_line&
+pid=\$!
+stopped=false
+preempted=false
+function on_term {
+    stopped=true
+    kill -TERM "\$pid" 2> /dev/null || true
+    if ! \$preempted && [[ -n \$job_id ]] && is_preempted; then
+        preempted=true
+        if submit_again "\$resubmits"; then
+            echo "Preempted: submitted job \$next to resume the run once this one ends."
+        else
+            echo "Preempted, and could not submit a job to resume the run; submit it again." >&2
+        fi
+    fi
+}
+trap on_term TERM
+status=0
+while :; do
+    wait "\$pid" && status=0 || status=\$?
+    kill -0 "\$pid" 2> /dev/null || break
+done
+# A run that finished after all needs no job to resume it.
+if ((status == 0)) && [[ -n \$next ]]; then
+    if scancel "\$next"; then
+        echo "The run finished before the preemption: cancelled job \$next."
+    else
+        echo "The run finished before the preemption; cancel job \$next, which would rerun it." >&2
+    fi
+fi
+# Stopped at the walltime, rather than cancelled, preempted or failed, when the time left
+# (M:SS or H:MM:SS) is about Slurm's warning: submit the job again, to resume the run once this
+# one ends.
+if ((status != 0)) && \$stopped && ! \$preempted && ((resubmits > 0)) && [[ -n \$job_id ]]; then
+    left=\$(squeue -h -j "\$job_id" -o %L 2> /dev/null || true)
+    seconds=\$(awk -F : '/^[0-9]+(:[0-9]+)+\$/ {s = 0; for (i = 1; i <= NF; i++) s = s * 60 + \$i
+        print s; exit} {print -1; exit}' <<< "\${left:--}")
+    if ((seconds >= 0 && seconds <= $warning + 60)); then
+        if submit_again \$((resubmits - 1)); then
+            echo "Out of time: submitted job \$next to resume the run once this one ends."
+        else
+            echo "Out of time, and could not submit a job to resume the run; submit it again." >&2
+        fi
+    fi
+fi
+exit "\$status"
+EOF
+)
 
 mkdir -p -- "$log_dir"
-# A requeued job would start the run again from scratch; resubmit instead, which resumes it.
-job_id=$(printf '%s\n' "$script" | sbatch --parsable \
-    "${slurm_options[@]}" \
-    --output="$log_dir/${job_name//%/%%}-%j.out" \
-    --time="$time_limit" \
-    --cpus-per-task="$cpus" \
-    --mem="$memory" \
-    --chdir="$PWD" \
-    --no-requeue \
-    --signal=B:TERM@120 \
-    "${site_options[@]}")
+job_id=$(printf '%s\n' "$script" | sbatch --parsable "${sbatch_options[@]}")
 
+resources="$cpus CPUs, $memory"
+if $node; then resources="a whole node"; fi
 cat << EOF
-Submitted the Nextflow manager as job $job_id (${site_options[*]}, $time_limit, $cpus CPUs, $memory).
+Submitted the Nextflow manager as job $job_id (${site_options[*]}, $time_limit, $resources).
     log:    $log_dir/$job_name-$job_id.out
     status: squeue -j $job_id
 EOF

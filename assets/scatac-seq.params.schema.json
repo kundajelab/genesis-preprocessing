@@ -21,8 +21,8 @@
         },
         "run_name": {
           "type": "string",
-          "pattern": "^[^/]+(/[^/]+)?$",
-          "description": "Run folder under workspace: NAME or FOLDER/NAME. Defaults to the input sheet's folder and basename without .tsv, e.g. Sorghum_bicolor/dap-seq-curated."
+          "pattern": "^[^/]+(/[^/]+)?(/part-[0-9]+)?$",
+          "description": "Run folder under workspace: NAME or FOLDER/NAME, with /part-NNNN for a chunk of a run (run-pipeline.sh --chunk-size). Defaults to the input sheet's folder and basename without .tsv, e.g. Sorghum_bicolor/dap-seq-curated."
         },
         "references": {
           "type": "string",
