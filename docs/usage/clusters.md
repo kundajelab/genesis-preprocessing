@@ -15,7 +15,9 @@ manager job runs from the current folder with 2 CPUs and 8 GB by default, and it
 `shared` QOS on Perlmutter (at most 48 hours; `-Q workflow` for NERSC's `workflow` QOS, up to 90
 days, once your project has access), the `normal` partition on Sherlock. Its walltime (`-T`) caps
 the whole run. Two minutes before it, Nextflow is told to stop and cancels its task jobs; submit
-again (the config makes resuming the default) to continue the run.
+again (the config makes resuming the default) to continue the run, or pass `--resubmit N` to have
+a job that reaches its walltime submit itself again, up to N times. A run that succeeds deletes
+its `work/` folder, after summarizing its resources; see [Work folders](#work-folders).
 
 The scripts choose a profile for the host they run on, unless `-p` names one:
 
@@ -54,6 +56,45 @@ since home folders are too small: `$CFS/PROJECT/$USER/references` with `nersc` a
 creates it if missing. Put each sheet's FASTAs and annotations there before a run. The templates
 in `conf/sites/` show these settings; copy one outside the checkout and pass it with
 `-c /path/site.config`.
+
+## Run on a whole node
+
+`-N`/`--node` runs the pipeline in one job on a whole node: Nextflow runs every task on that node
+(the `node` profile, added to the run's), so none waits in the Slurm queue, where small tasks
+otherwise spend far longer than they run.
+
+```bash
+pixi run submit-pipeline -N --resubmit 3 --workflow rna-seq /path/rna.tsv
+```
+
+- **Queue.** `-Q` is then the node's QOS on Perlmutter, `regular` by default; `preempt` costs half
+  after the first 2 hours but may stop the job then, and `debug` (30 minutes) suits trials.
+  `shared` gives at most half a node and is refused. On Sherlock or another Slurm cluster, `-Q` is
+  the node's partition. A whole node is charged whether or not its CPUs are busy.
+- **Resources.** Tasks share the node's CPUs and memory, less 4 CPUs and 8% of the memory for
+  Nextflow, podman-hpc and files in `/tmp`, which is held in memory on Perlmutter's compute
+  nodes. Downloads from URLs run 16 at a time rather than 8.
+- **Chunks.** A sheet of more than 1000 samples runs in chunks of 1000, one after another, each a
+  run of its own, `RUN_NAME/part-NNNN`, with its output in `PERSIST_DIR/RUN_NAME/part-NNNN/`.
+  Each chunk deletes its work folder when it succeeds, so scratch holds one chunk's work at a
+  time (about 3 TB for 1000 RNA-seq samples). A DAP-seq sample stays in its control's chunk.
+  Pass `--chunk-size N` (a `run-pipeline.sh` option, after `-N`) for another size; it works
+  without `-N` too. The chunks are kept in `WORKSPACE/RUN_NAME/chunks/`, where each chunk that
+  succeeds is marked `part-NNNN.done`. The first chunk that fails stops the run; submitting
+  again skips the chunks done and resumes the rest, which needs the same sheet and chunk size.
+- **Walltime.** A job lasts at most 48 hours. `--resubmit N` has a job that reaches its walltime
+  submit itself again, to resume the run once it ends, up to N times; a job that fails, or is
+  cancelled or preempted, does not. Five minutes before the walltime, Nextflow is told to stop
+  and kills its tasks.
+
+## Work folders
+
+A run that succeeds is summarized in `resources_TIMESTAMP.tsv` beside its trace files, then its
+`work/` folder is deleted, to keep scratch clean. Resuming that run later reruns every task, as
+the cache refers to deleted work. Pass `--keep-work` to keep the folder, e.g. to inspect
+intermediates. A run that fails or is stopped keeps its work folder, so that `-resume` continues
+it; delete it yourself if you abandon the run. A work folder named with Nextflow's `-w` is never
+deleted.
 
 ## Queue runs one at a time
 

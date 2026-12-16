@@ -14,7 +14,11 @@ Write PERSIST_RUN/resources_TIMESTAMP.tsv, TIMESTAMP that of the latest trace fi
     cpu-hours           Σ requested CPUs × realtime
     mem-gb-hours        Σ requested memory × realtime
     node-hours          Σ Slurm billing × elapsed / 256 (Perlmutter CPU node threads), over the
-                        tasks and the Nextflow manager jobs; nan without Slurm accounting
+                        tasks and the Nextflow manager jobs; nan without Slurm accounting. When
+                        the tasks ran in the manager's job (submit-pipeline.sh -N), the duration
+                        of each Nextflow run in the run folder (WORK_DIR's parent, from its
+                        .nextflow/history) at the manager job's billing; a run killed before it
+                        recorded its duration is not counted
     scratch-gb          du of WORK_DIR
     persistent-disk-gb  du of PERSIST_RUN
     gb-written          Σ wchar (every write, including to pipes and logs)
@@ -24,8 +28,8 @@ GB is 2^30 bytes, as in Nextflow. Every task attempt with a measured realtime co
 PERSIST_RUN/trace/execution_trace_*.txt; cached rows repeat earlier attempts and are skipped.
 Requests come from the trace's cpus and memory columns, with any executor (Slurm or local).
 Traces without them, from older runs, need the tasks' work folders: the requests are then
-Slurm's directives or the container's limits in each .command.run. Only
-scripts/submit-pipeline.sh runs this when a run finishes; run it yourself after other runs.
+Slurm's directives or the container's limits in each .command.run. scripts/run-pipeline.sh
+runs this when a run succeeds, before deleting its work folder; run it yourself after others.
 
 PERSIST_RUN: the run's folder of published output and trace files (PERSIST_DIR/RUN_NAME).
 WORK_DIR: the run's Nextflow work folder. Default: WORKSPACE/RUN_NAME/work, WORKSPACE from
@@ -143,9 +147,12 @@ cut -f 2 "$temporary/paths.tsv" | sed 's|$|/.command.run|' | tr '\n' '\0' \
             if (prev == "") return
             cpus = (slurm_cpus != "" ? slurm_cpus : (shares != "" ? shares / 1024 : ""))
             memory = (slurm_memory != "" ? slurm_memory : container_memory)
-            print prev, cpus, memory, (slurm_cpus != "" ? "slurm" : "-")
+            print prev, cpus, memory, (slurm ? "slurm" : "-")
         }
-        FNR == 1 { emit(); prev = FILENAME; slurm_cpus = slurm_memory = shares = container_memory = "" }
+        FNR == 1 { emit(); prev = FILENAME; slurm = 0
+            slurm_cpus = slurm_memory = shares = container_memory = "" }
+        # A Slurm job, though one of 1 CPU has no -c.
+        /^#SBATCH / { slurm = 1 }
         /^#SBATCH -c [0-9]+$/ { slurm_cpus = $3 }
         /^#SBATCH --mem [0-9]+M$/ { slurm_memory = $3 + 0 }
         match($0, /--cpu-shares [0-9]+/) { shares = substr($0, RSTART + 13, RLENGTH - 13) }
@@ -155,22 +162,62 @@ cut -f 2 "$temporary/paths.tsv" | sed 's|$|/.command.run|' | tr '\n' '\0' \
 
 # Slurm's billing for the tasks and for the Nextflow manager jobs whose logs name this run.
 node_hours=nan
-if command -v sacct > /dev/null && grep -q $'\tslurm$' "$temporary/requests.tsv"; then
-    cut -f 2 "$temporary/tasks.tsv" > "$temporary/jobs.txt"
+if command -v sacct > /dev/null; then
     for log in "$HOME"/logs/genesis/*.out; do
         [[ -e $log ]] || continue
         if awk -v persist="$persist" '$1 == "publish_base" && $3 == persist {found = 1; exit}
             END {exit !found}' "$log"; then
             awk '/^Nextflow manager: job [0-9]+/ {print $4; exit}' "$log"
         fi
-    done >> "$temporary/jobs.txt"
-    sort -u "$temporary/jobs.txt" | { grep -E '^[0-9]+$' || true; } | xargs -n 500 \
-        | while read -r jobs; do
+    done | { grep -E '^[0-9]+$' || true; } | sort -u > "$temporary/managers.txt"
+    # The job IDs of the tasks Slurm ran; a local task's native_id is its process ID instead.
+    awk -F '\t' '
+        FILENAME ~ /paths.tsv$/ { key[$2 "/.command.run"] = $1; next }
+        FILENAME ~ /requests.tsv$/ { if ($4 == "slurm") slurm[key[$1]] = 1; next }
+        substr($1, 1, 9) in slurm { print $2 }
+    ' "$temporary/paths.tsv" "$temporary/requests.tsv" "$temporary/tasks.tsv" \
+        > "$temporary/slurm-tasks.txt"
+    history="$(dirname -- "$work")/.nextflow/history"
+    if [[ -s $temporary/slurm-tasks.txt ]]; then
+        cat -- "$temporary/slurm-tasks.txt" "$temporary/managers.txt" \
+            | { grep -E '^[0-9]+$' || true; } | sort -u | xargs -n 500 \
+            | while read -r jobs; do
+                sacct -X -n -P -o ElapsedRaw,AllocTRES -j "${jobs// /,}"
+            done > "$temporary/billing.txt"
+        node_hours=$(awk -F '|' '
+            match($2, /billing=[0-9]+/) { total += substr($2, RSTART + 8, RLENGTH - 8) * $1 }
+            END { printf "%.3f", total / 3600 / 256 }' "$temporary/billing.txt")
+    elif [[ -s $temporary/managers.txt && -f $history ]]; then
+        # The tasks ran in the manager's job, on its node (submit-pipeline.sh -N), which may
+        # have run other runs too: bill this run's Nextflow runs, by their durations in the run
+        # folder's history (DATE TIME, DURATION, ...), at the manager jobs' highest billing.
+        xargs -n 500 < "$temporary/managers.txt" | while read -r jobs; do
             sacct -X -n -P -o ElapsedRaw,AllocTRES -j "${jobs// /,}"
         done > "$temporary/billing.txt"
-    node_hours=$(awk -F '|' '
-        match($2, /billing=[0-9]+/) { total += substr($2, RSTART + 8, RLENGTH - 8) * $1 }
-        END { printf "%.3f", total / 3600 / 256 }' "$temporary/billing.txt")
+        node_hours=$(awk -F '\t' '
+            function hours(text,    total, n, i, part, value) {
+                n = split(text, part, " ")
+                for (i = 1; i <= n; i++) {
+                    value = part[i] + 0
+                    if (part[i] ~ /ms$/) total += value / 3600000
+                    else if (part[i] ~ /s$/) total += value / 3600
+                    else if (part[i] ~ /m$/) total += value / 60
+                    else if (part[i] ~ /h$/) total += value
+                    else if (part[i] ~ /d$/) total += value * 24
+                }
+                return total
+            }
+            FILENAME ~ /billing.txt$/ {
+                if (split($0, field, "|") >= 2 && match(field[2], /billing=[0-9]+/)) {
+                    value = substr(field[2], RSTART + 8, RLENGTH - 8) + 0
+                    if (value > billing) billing = value
+                }
+                next
+            }
+            $2 != "-" { total += hours($2) }
+            END { if (billing) printf "%.3f", total * billing / 256; else printf "nan" }
+        ' "$temporary/billing.txt" "$history")
+    fi
 fi
 
 scratch_kb=$(du -sk -- "$work" | cut -f 1)

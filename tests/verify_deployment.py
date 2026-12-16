@@ -7,6 +7,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -230,6 +231,128 @@ def check_pipeline_references(work: Path) -> None:
     assert (work / "workspace" / "sheets" / "remote").is_dir()
 
 
+def check_run_chunks(work: Path) -> None:
+    """run-pipeline.sh runs a long sheet in chunks, one after another, and cleans up after runs.
+
+    A run that succeeds is summarized and its work folder deleted, unless --keep-work or the work
+    folder is one Nextflow arguments name; a failed chunk stops the run, which a rerun resumes.
+    """
+    work.mkdir(parents=True)
+    runs = work / "runs.txt"
+    # pixi runs split-sheet.py with this Python; as Nextflow, it records the run, leaves a work
+    # folder and a trace file, and fails for the run named FAIL_RUN. The run named SLOW_RUN waits
+    # to be signalled, and then still succeeds, as a run that was finishing does.
+    started = work / "started"
+    pixi = f"""#!/bin/sh
+shift 3
+if [ "$1" = python ]; then shift; exec '{sys.executable}' "$@"; fi
+input=""
+while [ $# -gt 0 ]; do
+    case "$1" in --workspace) w=$2 ;; --run_name) r=$2 ;; --input) input=$2 ;; esac
+    shift
+done
+printf '%s\\t%s\\n' "$r" "$(tail -n +2 "$input" | cut -f 1 | paste -s -d , -)" >> '{runs}'
+mkdir -p "$w/$r/trace" "$w/$r/work/ab/cdef1234"
+trace="$w/$r/trace/execution_trace_2026-12-01_00-00-00.txt"
+printf 'hash\\tnative_id\\tstatus\\trealtime\\t%%cpu\\tpeak_rss\\twchar' > "$trace"
+printf '\\tcpus\\tmemory\\n' >> "$trace"
+printf 'ab/cdef12\\t1\\tCOMPLETED\\t1h\\t100%%\\t1 GB\\t1 GB\\t2\\t4 GB\\n' >> "$trace"
+printf '#!/bin/bash\\nbash .command.sh\\n' > "$w/$r/work/ab/cdef1234/.command.run"
+[ "$r" = "${{FAIL_RUN:-}}" ] && exit 1
+if [ "$r" = "${{SLOW_RUN:-}}" ]; then
+    trap 'kill "$sleeper"; exit 0' TERM
+    sleep 30 &
+    sleeper=$!
+    touch '{started}'
+    wait
+fi
+exit 0
+"""
+    local = host_environment(work / "tools", {"pixi": pixi, "docker": TRUE})
+    workspace = work / "workspace"
+    sheet = work / "dap.tsv"
+    header = "sample_id\tcontrol_sample\n"
+    # c1 controls t1 and t2, so the three share a chunk, though chunks are of 2.
+    sheet.write_text(header + "t1\tc1\nc1\t-\nt2\tc1\ns3\t-\ns4\t-\n")
+
+    def launch(*arguments: str, **variables: str) -> subprocess.CompletedProcess[str]:
+        runs.unlink(missing_ok=True)
+        return subprocess.run(
+            [str(ROOT / "scripts/run-pipeline.sh"), "-w", str(workspace), "-R", str(work / "refs"),
+             *arguments],
+            env={**local, **variables}, cwd=work, capture_output=True, text=True,
+        )  # fmt: skip
+
+    def ran() -> list[list[str]]:
+        return [line.split("\t") for line in runs.read_text().splitlines()]
+
+    run = workspace / work.name / "dap"
+    chunks = run / "chunks"
+    result = launch("--chunk-size", "2", str(sheet), FAIL_RUN=f"{work.name}/dap/part-0002")
+    assert result.returncode == 1, result
+    assert ran() == [[f"{work.name}/dap/part-0001", "t1,c1,t2"], [f"{work.name}/dap/part-0002",
+                     "s3,s4"]], ran()  # fmt: skip
+    assert (chunks / "part-0001.done").exists() and not (chunks / "part-0002.done").exists()
+    assert "Chunk part-0002 did not finish (exit status 1)" in result.stderr, result.stderr
+    # The chunk that succeeded was summarized and its work deleted; the failed one keeps its work.
+    assert (run / "part-0001/resources_2026-12-01_00-00-00.tsv").is_file()
+    assert not (run / "part-0001/work").exists() and (run / "part-0002/work").is_dir()
+    # A rerun skips the chunk done and resumes the other.
+    result = launch("--chunk-size", "2", str(sheet), "-resume")
+    assert result.returncode == 0 and "All 2 chunks" in result.stdout, result
+    assert ran() == [[f"{work.name}/dap/part-0002", "s3,s4"]], ran()
+    assert not (run / "part-0002/work").exists()
+    # Another chunk size, or a changed sheet, would no longer match the chunks run.
+    result = launch("--chunk-size", "3", str(sheet))
+    assert result.returncode == 2 and "would no longer match" in result.stderr, result
+    assert not runs.exists()
+
+    # Signalled during a chunk that then succeeds, the run stops after it, unfinished.
+    slow = work / "slow.tsv"
+    shutil.copy(sheet, slow)
+    runs.unlink(missing_ok=True)
+    process = subprocess.Popen(
+        [str(ROOT / "scripts/run-pipeline.sh"), "-w", str(workspace), "-R", str(work / "refs"),
+         "--chunk-size", "2", str(slow)],
+        env={**local, "SLOW_RUN": f"{work.name}/slow/part-0001"}, cwd=work,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    deadline = time.monotonic() + 30
+    while not started.exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    process.send_signal(signal.SIGTERM)
+    _, errors = process.communicate(timeout=30)
+    assert process.returncode == 143, (process.returncode, errors)
+    assert "Stopped after chunk part-0001" in errors, errors
+    assert [name for name, _ in ran()] == [f"{work.name}/slow/part-0001"], ran()
+    slow_chunks = workspace / work.name / "slow/chunks"
+    assert (slow_chunks / "part-0001.done").exists()
+    assert not (slow_chunks / "part-0002.done").exists()
+
+    # A sheet that fits in a chunk is one ordinary run, as without --chunk-size.
+    small = work / "small.tsv"
+    small.write_text(header + "s1\t-\ns2\t-\n")
+    result = launch("--chunk-size", "2", str(small))
+    assert result.returncode == 0 and ran() == [[f"{work.name}/small", "s1,s2"]], result
+    small_run = workspace / work.name / "small"
+    assert not (small_run / "chunks").exists() and not (small_run / "work").exists()
+    assert (small_run / "resources_2026-12-01_00-00-00.tsv").is_file()
+    assert f"Deleted the work folder {small_run}/work" in result.stdout, result.stdout
+    # --keep-work keeps it; so does a work folder that Nextflow arguments name, even with
+    # --clean-work; a failed run keeps it.
+    assert launch("--keep-work", str(small)).returncode == 0 and (small_run / "work").is_dir()
+    # Relative to the run folder, where Nextflow runs.
+    (small_run / "elsewhere").mkdir()
+    result = launch("--clean-work", str(small), "-w", "elsewhere")
+    assert result.returncode == 0 and (small_run / "elsewhere").is_dir(), result
+    assert "Kept the work folder" in result.stdout, result.stdout
+    assert launch(str(small), FAIL_RUN=f"{work.name}/small").returncode == 1
+    assert (small_run / "work").is_dir()
+    assert launch(str(small)).returncode == 0 and not (small_run / "work").exists()
+    result = launch("--chunk-size", "two", str(small))
+    assert result.returncode == 2 and "whole number" in result.stderr, result
+
+
 def check_submit_pipeline(work: Path) -> None:
     """submit-pipeline.sh queues run-pipeline.sh, its arguments unchanged, with site settings."""
     work.mkdir(parents=True)
@@ -355,8 +478,6 @@ def check_submit_pipeline(work: Path) -> None:
     ]:
         assert option in options(), (option, options())
     assert "squeue --me -n genesis-serial-batch-1" in result.stdout, result.stdout
-    # The job script finds that log under the run's name, unescaped.
-    assert f"log={work}/logs/run%1-" in script.read_text(), script.read_text()
     bad_group = submit(nersc, "-S", "two words", *run)
     assert bad_group.returncode == 2 and "Serial group" in bad_group.stderr, bad_group
 
@@ -373,56 +494,143 @@ def check_submit_pipeline(work: Path) -> None:
     local = submit(host_environment(work / "local", {"docker": TRUE}), str(sheet))
     assert local.returncode == 2 and "needs a Slurm profile" in local.stderr, local
 
-    # A finished run is summarized from the folders Nextflow reported in the job's log; a failed
-    # one is not.
-    publish, task = work / "runs/my sheet", work / "scratch/my sheet/work/ab/cdef1234"
-    reporting_pixi = f"""#!/bin/sh
-mkdir -p '{publish}/trace' '{task}'
-trace='{publish}/trace/execution_trace_2026-11-30_10-05-03.txt'
+    # A run that succeeds is summarized, then its work folder deleted, by run-pipeline.sh in the
+    # job; a failed one keeps its work folder for -resume and is not summarized. With sherlock
+    # and no $OAK, output stays in the run folder.
+    reporting_pixi = """#!/bin/sh
+while [ $# -gt 0 ]; do
+    case "$1" in --workspace) w=$2 ;; --run_name) r=$2 ;; --persist_dir) p=$2 ;; esac
+    shift
+done
+publish="${p:+$p/$r}"
+publish="${publish:-$w/$r}"
+mkdir -p "$publish/trace" "$w/$r/work/ab/cdef1234"
+trace="$publish/trace/execution_trace_2026-11-30_10-05-03.txt"
 printf 'hash\\tnative_id\\tstatus\\trealtime\\t%%cpu\\tpeak_rss\\twchar\\n' > "$trace"
 printf 'ab/cdef12\\t1\\tCOMPLETED\\t1h\\t100%%\\t1 GB\\t1 GB\\n' >> "$trace"
-printf '#SBATCH -c 1\\n#SBATCH --mem 2048M\\n' > '{task}/.command.run'
-echo '  publish_base   : {publish}'
-echo '  workDir        : {task.parent.parent}'
-exit "${{EXIT:-0}}"
+printf '#SBATCH -c 1\\n#SBATCH --mem 2048M\\n' > "$w/$r/work/ab/cdef1234/.command.run"
+echo "  publish_base   : $publish"
+exit "${EXIT:-0}"
 """
     reporting = host_environment(
         work / "reporting", {"sbatch": sbatch, "pixi": reporting_pixi, "apptainer": TRUE}
     )
     assert submit(reporting, "-R", str(work / "refs"), str(sheet)).returncode == 0
     log = work / f"logs/genesis-{work.name}-my sheet-7.out"
+    run_folder = work / "scratch/workspace" / work.name / "my sheet"
+    summary = run_folder / "resources_2026-11-30_10-05-03.tsv"
     for status in (3, 0):
         with log.open("w") as stream:
             job = subprocess.run(
                 ["bash", str(script)],
-                env={**reporting, "SLURM_JOB_ID": "7", "EXIT": str(status)},
+                env={**reporting, "SLURM_JOB_ID": "7", "EXIT": str(status),
+                     "SCRATCH": str(work / "scratch")},
                 cwd=work, stdout=stream, stderr=subprocess.PIPE, text=True,
             )  # fmt: skip
         assert job.returncode == status, job.stderr
         # Named with the trace files' timestamp.
-        summary = publish / "resources_2026-11-30_10-05-03.tsv"
         assert summary.exists() == (status == 0), (status, log.read_text())
+        assert (run_folder / "work").exists() == (status != 0), (status, log.read_text())
     summary_lines = summary.read_text().splitlines()
     assert "cpu-hours\t1.000" in summary_lines and "node-hours\tnan" in summary_lines
+    assert f"Deleted the work folder {run_folder}/work" in log.read_text(), log.read_text()
+
+    # A whole node (-N): the node profile added to the run's, chunks of 1000 samples (a chunk
+    # size given to run-pipeline.sh comes after, so it wins), regular unless -Q says otherwise,
+    # and more warning before the walltime; no CPU or memory request.
+    result = submit(nersc, "-N", *run)
+    assert result.returncode == 0 and "a whole node" in result.stdout, result
+    for option in [
+        "--qos=regular", "--constraint=cpu", "--nodes=1", "--exclusive", "--no-requeue",
+        "--signal=B:TERM@300",
+    ]:  # fmt: skip
+        assert option in options(), (option, options())
+    assert not any(option.startswith(("--cpus-per-task", "--mem")) for option in options())
+    # Without the backslashes that %q may put before commas.
+    text = script.read_text().replace("\\", "")
+    assert "--chunk-size 1000 -p nersc,test,node" in text and "-Xmx8g" in text, text
+    result = submit(nersc, "-N", "-Q", "preempt", "-p", "nersc", "--chunk-size", "5", str(sheet))
+    assert result.returncode == 0 and "--qos=preempt" in options(), (result, options())
+    text = script.read_text().replace("\\", "")
+    assert "--chunk-size 1000 -p nersc,node --chunk-size 5" in text, text
+    # Without -p, the host's profile, with node added.
+    assert submit(nersc, "-N", "-R", str(work / "refs"), str(sheet)).returncode == 0
+    text = script.read_text().replace("\\", "")
+    assert "-p nersc,node --chunk-size 1000" in text, text
+    for arguments, message in [
+        (("-N", "-M", "4G"), "drop -C and -M"),
+        (("-N", "-C", "4"), "drop -C and -M"),
+        (("-N", "-Q", "shared"), "QOS of whole nodes"),
+        (("--resubmit", "two"), "whole number"),
+    ]:
+        refused = submit(nersc, *arguments, *run)
+        assert refused.returncode == 2 and message in refused.stderr, (arguments, refused)
+    # Elsewhere, the partition's whole node with all its memory.
+    stand_in(work / "sherlock", "pixi", pixi)
+    assert submit(sherlock, "-N", "-R", str(work / "refs"), str(sheet)).returncode == 0
+    for option in ["--partition=normal", "--nodes=1", "--exclusive", "--mem=0"]:
+        assert option in options(), (option, options())
 
     # Slurm's SIGTERM before the walltime reaches Nextflow, and the job waits for its cleanup.
-    marker = work / "cleaned-up"
+    # Out of time (squeue reports the time left as about Slurm's warning, 2 minutes), the job
+    # submits itself again to resume the run once it ends, passing on one fewer resubmission;
+    # cancelled with more time left, it does not.
+    marker, resubmitted = work / "cleaned-up", work / "resubmitted.txt"
     slow_pixi = (
         f"#!/bin/bash\ntrap 'sleep 1; touch \"{marker}\"; exit 143' TERM\nsleep 30 &\nwait\n"
     )
     stand_in(work / "sherlock", "pixi", slow_pixi)
-    assert submit(sherlock, "-R", str(work / "refs"), str(sheet)).returncode == 0
+    assert submit(sherlock, "--resubmit", "2", "-R", str(work / "refs"), str(sheet)).returncode == 0
+    job_tools = {
+        "squeue": '#!/bin/sh\necho "$LEFT"\n',
+        "sbatch": (
+            f'#!/bin/sh\n{{ echo "GENESIS_RESUBMITS=$GENESIS_RESUBMITS"; printf \'%s\\n\' "$@"; }}'
+            f" > '{resubmitted}'\necho 43\n"
+        ),
+    }
+    job_environment = host_environment(work / "job-tools", job_tools)
+    job_environment["PATH"] = f"{work / 'job-tools'}:{sherlock['PATH']}"
+    for left, again in (("1:30", True), ("10:00", False), ("1:02:00", False)):
+        marker.unlink(missing_ok=True)
+        resubmitted.unlink(missing_ok=True)
+        job_process = subprocess.Popen(
+            ["bash", str(script)],
+            env={**job_environment, "SCRATCH": str(work / "scratch"), "SLURM_JOB_ID": "7",
+                 "LEFT": left},
+            cwd=work, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )  # fmt: skip
+        time.sleep(3)
+        job_process.send_signal(signal.SIGTERM)
+        status = job_process.wait(timeout=30)
+        assert status == 143 and marker.exists(), (left, status, marker.exists())
+        assert resubmitted.exists() == again, left
     job_process = subprocess.Popen(
         ["bash", str(script)],
-        env={**sherlock, "SCRATCH": str(work / "scratch")},
-        cwd=work,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+        env={**job_environment, "SCRATCH": str(work / "scratch"), "SLURM_JOB_ID": "7",
+             "LEFT": "1:30"},
+        cwd=work, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+    )  # fmt: skip
     time.sleep(3)
     job_process.send_signal(signal.SIGTERM)
-    status = job_process.wait(timeout=30)
-    assert status == 143 and marker.exists(), (status, marker.exists())
+    output, _ = job_process.communicate(timeout=30)
+    assert "submitted job 43 to resume the run" in output, output
+    resubmission = resubmitted.read_text().splitlines()
+    assert resubmission[0] == "GENESIS_RESUBMITS=1", resubmission
+    for option in ["--dependency=afterany:7", "--partition=normal", "--signal=B:TERM@120"]:
+        assert option in resubmission, (option, resubmission)
+    assert resubmission[-1] == str(script), resubmission
+    # The last resubmission allowed submits no more.
+    resubmitted.unlink()
+    job_process = subprocess.Popen(
+        ["bash", str(script)],
+        env={**job_environment, "SCRATCH": str(work / "scratch"), "SLURM_JOB_ID": "8",
+             "LEFT": "1:30", "GENESIS_RESUBMITS": "0"},
+        cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )  # fmt: skip
+    time.sleep(3)
+    job_process.send_signal(signal.SIGTERM)
+    assert job_process.wait(timeout=30) == 143 and not resubmitted.exists()
+    stand_in(work / "sherlock", "pixi", pixi)
     # The job is named after the sheet's folder and basename, as the run is, so alike-named
     # sheets of different species are told apart; for a URL too.
     (work / "Zea_mays").mkdir()
@@ -595,7 +803,8 @@ def check_resource_summary(work: Path) -> None:
     )
     for task, script in {
         "ab/cdef1234": "#SBATCH -c 2\n#SBATCH --mem 4096M\n#SBATCH --qos=shared --mem=8192M\n",
-        "12/3456789a": "podman run -i --cpu-shares 4096 --memory 2048m image bash\n",
+        # A Slurm task requesting neither CPUs nor memory, so limited by its container's.
+        "12/3456789a": "#SBATCH -J nf-B\npodman run -i --cpu-shares 4096 --memory 2048m image\n",
     }.items():
         (scratch / task).mkdir(parents=True)
         (scratch / task / ".command.run").write_text(script)
@@ -675,6 +884,39 @@ def check_resource_summary(work: Path) -> None:
         "gb-written": "1.000", "avg-%cpu": "70.000", "avg-%mem": "25.000",
     }, local_values  # fmt: skip
 
+    # Tasks that ran on the manager's node (submit-pipeline.sh -N): local tasks, whose native_id
+    # is a process ID, not a job's. The run's Nextflow runs, from the run folder's history, took
+    # 1.5 h and 30 min (one killed before recording its duration), at the manager job's billing
+    # of a whole node.
+    node, node_work = work / "runs/node", work / "workspace/node/work"
+    (node / "trace").mkdir(parents=True)
+    shutil.copy(local / "trace/execution_trace_2026-11-03_00-00-00.txt", node / "trace")
+    shutil.copytree(local_work, node_work)
+    (node_work.parent / ".nextflow").mkdir()
+    (node_work.parent / ".nextflow/history").write_text(
+        "2026-11-03 00:00:00\t1h 30m\tgreat_run\tERR\tabc\tsession\tnextflow run\n"
+        "2026-11-03 02:00:00\t-\tkilled_run\t-\tabc\tsession\tnextflow run\n"
+        "2026-11-03 03:00:00\t30m\tlast_run\tOK\tabc\tsession\tnextflow run\n"
+    )
+    (home / "logs/genesis/genesis-node-901.out").write_text(
+        f"Nextflow manager: job 901 on nid000002\n  publish_base   : {node}\n"
+    )
+    whole_node = '#!/bin/sh\nwhile [ "$1" != -j ]; do shift; done\n'
+    whole_node += "case \"$2\" in 901) echo '7200|billing=256,cpu=256' ;; *) exit 1 ;; esac\n"
+
+    def node_hours(tools: dict[str, str]) -> str:
+        run = subprocess.run(
+            [str(ROOT / "scripts/summarize-resources.sh"), str(node), str(node_work)],
+            env=host_environment(work / f"tools-node-{len(tools)}", tools, HOME=str(home)),
+            capture_output=True, text=True,
+        )  # fmt: skip
+        assert run.returncode == 0, run.stderr
+        lines = (node / "resources_2026-11-03_00-00-00.tsv").read_text().splitlines()
+        return dict(line.split("\t") for line in lines)["node-hours"]
+
+    assert node_hours({"sacct": whole_node}) == "2.000"
+    assert node_hours({}) == "nan"
+
     # Without WORK_DIR, the work folder is WORKSPACE/FOLDER/NAME/work for PERSIST_DIR/FOLDER/NAME
     # (the default run names), or else WORKSPACE/NAME/work (e.g. -n NAME). WORKSPACE is
     # $SCRATCH/workspace here.
@@ -706,6 +948,7 @@ def main() -> None:
         if not any(shutil.which(tool, path=BASE_PATH) for tool in ("sbatch", "apptainer")):
             check_default_references(folder / "references")
             check_pipeline_references(folder / "pipeline")
+            check_run_chunks(folder / "chunks")
             check_submit_pipeline(folder / "submit")
             check_submit_series(folder / "series")
         for profile, executor, runtime in [
@@ -720,6 +963,8 @@ def main() -> None:
             # test comes after the others in nextflow.config, so its caps replace theirs.
             ("local,docker,test", "local", "docker"),
             ("nersc,test", "slurm", "podman"),
+            # node comes after the Slurm profiles, so its local executor replaces theirs.
+            ("nersc,node", "local", "podman"),
         ]:
             output = subprocess.check_output(
                 [
@@ -741,8 +986,11 @@ def main() -> None:
             assert f"process.executor = '{executor}'" in output
             assert f"{runtime}.enabled = true" in output
             if profile == "nersc":
-                assert "executor.queueSize = 500" in output
-                assert "executor.pollInterval = '5 min'" in output
+                # Slurm's only, so that they do not slow a local executor (the node profile).
+                assert "executor.$slurm.queueSize = 500" in output
+                assert "executor.$slurm.pollInterval = '5 min'" in output
+                assert "executor.$slurm.submitRateLimit = '20/1min'" in output
+                assert not re.search(r"^executor\.(pollInterval|submitRateLimit)", output, re.M)
                 assert "--constraint=cpu --qos=${params.queue ?: 'shared'}" in output
                 assert "toMega() + 512}M" in output
                 assert "podman.runOptions = '--user 0:0 --group-add keep-groups'" in output
@@ -769,6 +1017,16 @@ def main() -> None:
                     if re.search(r"\b(curl|aria2c|wget|sra-fetch|prefetch)\b", body)
                 }
                 assert set(selector.group(1).split("|")) == online, (selector.group(1), online)
+            if profile == "nersc,node":
+                # The node's CPUs and memory, less a reserve, as the local executor's and the
+                # tasks' limits; no Slurm-wide poll interval or rate limit.
+                cpus = max(1, (os.process_cpu_count() or 1) - 4)
+                assert f"executor.$local.cpus = {cpus}\n" in output, output
+                assert f"process.resourceLimits.cpus = {cpus}\n" in output, output
+                assert "executor.$local.memory = " in output, output
+                assert "process.'withName:DOWNLOAD_URLS'.maxForks = 16" in output, output
+                assert not re.search(r"^executor\.(pollInterval|submitRateLimit)", output, re.M)
+                assert "podman.runOptions = '--user 0:0 --group-add keep-groups'" in output
             if "test" in profile.split(","):
                 # Every process, whatever it requests.
                 assert "process.resourceLimits.cpus = 1\n" in output, output
@@ -790,8 +1048,8 @@ def main() -> None:
         assert str(shim) not in path.split(":") and str(folder) in path.split(":"), path
         check_shim_descriptors(folder / "descriptors", shim)
     print(
-        "PASS: default profile and references per host, pipeline and series submission, ten"
-        " parsed profiles, podman-hpc shim, resource summary"
+        "PASS: default profile and references per host, pipeline and series submission, whole-node"
+        " runs, chunks and work cleanup, eleven parsed profiles, podman-hpc shim, resource summary"
     )
 
 

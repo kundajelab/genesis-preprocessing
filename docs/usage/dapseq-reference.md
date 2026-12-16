@@ -79,7 +79,7 @@ from `scripts/get-default-workspace.sh`, is `$SCRATCH/workspace` when `$SCRATCH`
 is set and `workspace/` in this repository otherwise; override it with
 `-w`/`--workspace`. A run folder contains:
 
-- `work/`: the Nextflow work directory.
+- `work/`: the Nextflow work directory, deleted when the run succeeds (`--keep-work` keeps it).
 - `output/`: published results.
 - `trace/`: timestamped execution report, timeline, trace, and DAG files, and
   `samplesheet_TIMESTAMP.tsv`, the sheet the run read.
@@ -94,10 +94,13 @@ Use `-R`/`--references /path` to choose the reference location; the wrapper crea
 missing. It defaults to project storage on Perlmutter and Sherlock (see
 [running on Perlmutter and Sherlock](clusters.md)) and to `references/` in this repository
 elsewhere. Like the sheet and `-w`, a relative `-R` resolves from your current folder, whereas
-relative paths in Nextflow arguments resolve against the run folder. Nextflow retains intermediate FASTQs and BAMs under its
-work directory for caching; retain it for `-resume` and clean it only when those
-intermediates are no longer needed. Task scripts run with `bash -euxo pipefail`,
-so each task's `.command.log` records the commands it ran.
+relative paths in Nextflow arguments resolve against the run folder. Nextflow keeps
+intermediate FASTQs and BAMs in the work directory, which `-resume` needs. The wrapper deletes it
+once a run succeeds, after summarizing the run's resources; a run that fails or is stopped keeps
+it, so `-resume` continues where it stopped. Pass `--keep-work` to keep it after success too,
+e.g. to inspect intermediates; resuming a run whose work was deleted reruns every task. A work
+directory that Nextflow arguments name (`-w`) is never deleted. Task scripts run with
+`bash -euxo pipefail`, so each task's `.command.log` records the commands it ran.
 
 ```bash
 # Path to the most recent execution report (optional argument: WORKSPACE).
@@ -105,9 +108,9 @@ pixi run get-latest-report
 # Follow a task's log by the hash Nextflow prints, hiding `set -x` lines.
 pixi run watch-log ab/123456
 # Totals for a run (hours, disk, utilization) in PERSIST_DIR/RUN_NAME/resources_TIMESTAMP.tsv,
-# TIMESTAMP that of its latest trace files, with any
-# executor, from its trace files and work folder. Only scripts/submit-pipeline.sh runs it
-# automatically, when a run finishes; run it yourself after run-pipeline.sh runs.
+# TIMESTAMP that of its latest trace files, with any executor, from its trace files and work
+# folder. scripts/run-pipeline.sh runs it when a run succeeds, before deleting the work folder;
+# run it yourself for a run that failed, while its work folder exists.
 pixi run summarize-resources PERSIST_DIR/RUN_NAME
 ```
 
