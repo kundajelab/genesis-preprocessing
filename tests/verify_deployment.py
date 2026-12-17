@@ -223,9 +223,9 @@ def check_pipeline_references(work: Path) -> None:
     renamed = launch(local, "-R", str(given), "-n", "mine", str(sheet))
     assert values(renamed, "--run_name") == ["mine"], renamed
     # A sheet at a URL goes to Nextflow unchanged, which reads it; its folder and basename name
-    # the run.
+    # the run. Unchunked, as this pixi runs no split-sheet.py (verify_split_sheet reads URLs).
     url = "https://example.org/sheets/remote.tsv"
-    remote = launch(local, "-R", str(given), url)
+    remote = launch(local, "-R", str(given), "--chunk-size", "0", url)
     assert values(remote, "--input") == [url], remote
     assert values(remote, "--run_name") == ["sheets/remote"], remote
     assert (work / "workspace" / "sheets" / "remote").is_dir()
@@ -234,8 +234,9 @@ def check_pipeline_references(work: Path) -> None:
 def check_run_chunks(work: Path) -> None:
     """run-pipeline.sh runs a long sheet in chunks, one after another, and cleans up after runs.
 
-    A run that succeeds is summarized and its work folder deleted, unless --keep-work or the work
-    folder is one Nextflow arguments name; a failed chunk stops the run, which a rerun resumes.
+    A run that succeeds is summarized and its work folder deleted, unless --no-clean-work or the
+    work folder is one Nextflow arguments name; a failed chunk stops the run, which a rerun
+    resumes.
     """
     work.mkdir(parents=True)
     runs = work / "runs.txt"
@@ -338,9 +339,11 @@ exit 0
     assert not (small_run / "chunks").exists() and not (small_run / "work").exists()
     assert (small_run / "resources_2026-12-01_00-00-00.tsv").is_file()
     assert f"Deleted the work folder {small_run}/work" in result.stdout, result.stdout
-    # --keep-work keeps it; so does a work folder that Nextflow arguments name, even with
+    # Without --chunk-size, as small a sheet runs as one run too, splitting nothing.
+    assert launch(str(small)).returncode == 0 and not (small_run / "chunks").exists()
+    # --no-clean-work keeps the work folder; so does one that Nextflow arguments name, even with
     # --clean-work; a failed run keeps it.
-    assert launch("--keep-work", str(small)).returncode == 0 and (small_run / "work").is_dir()
+    assert launch("--no-clean-work", str(small)).returncode == 0 and (small_run / "work").is_dir()
     # Relative to the run folder, where Nextflow runs.
     (small_run / "elsewhere").mkdir()
     result = launch("--clean-work", str(small), "-w", "elsewhere")
@@ -535,9 +538,8 @@ exit "${EXIT:-0}"
     assert "cpu-hours\t1.000" in summary_lines and "node-hours\tnan" in summary_lines
     assert f"Deleted the work folder {run_folder}/work" in log.read_text(), log.read_text()
 
-    # A whole node (-N): the node profile added to the run's, chunks of 1000 samples (a chunk
-    # size given to run-pipeline.sh comes after, so it wins), regular unless -Q says otherwise,
-    # and more warning before the walltime; no CPU or memory request.
+    # A whole node (-N): the node profile added to the run's, other arguments unchanged, regular
+    # unless -Q says otherwise, and more warning before the walltime; no CPU or memory request.
     result = submit(nersc, "-N", *run)
     assert result.returncode == 0 and "a whole node" in result.stdout, result
     for option in [
@@ -548,15 +550,17 @@ exit "${EXIT:-0}"
     assert not any(option.startswith(("--cpus-per-task", "--mem")) for option in options())
     # Without the backslashes that %q may put before commas.
     text = script.read_text().replace("\\", "")
-    assert "--chunk-size 1000 -p nersc,test,node" in text and "-Xmx8g" in text, text
+    assert "-p nersc,test,node" in text and "-Xmx8g" in text, text
+    # One resubmission by default.
+    assert "resubmits=${GENESIS_RESUBMITS:-1}" in text, text
     result = submit(nersc, "-N", "-Q", "preempt", "-p", "nersc", "--chunk-size", "5", str(sheet))
     assert result.returncode == 0 and "--qos=preempt" in options(), (result, options())
     text = script.read_text().replace("\\", "")
-    assert "--chunk-size 1000 -p nersc,node --chunk-size 5" in text, text
+    assert "-p nersc,node --chunk-size 5" in text, text
     # Without -p, the host's profile, with node added.
     assert submit(nersc, "-N", "-R", str(work / "refs"), str(sheet)).returncode == 0
     text = script.read_text().replace("\\", "")
-    assert "-p nersc,node --chunk-size 1000" in text, text
+    assert "-p nersc,node -R" in text, text
     for arguments, message in [
         (("-N", "-M", "4G"), "drop -C and -M"),
         (("-N", "-C", "4"), "drop -C and -M"),
@@ -576,17 +580,27 @@ exit "${EXIT:-0}"
     # submits itself again to resume the run once it ends, passing on one fewer resubmission;
     # cancelled with more time left, it does not.
     marker, resubmitted = work / "cleaned-up", work / "resubmitted.txt"
+    # Stopped, the run exits with TERM_STATUS: 143, or 0 for a run that finished meanwhile.
     slow_pixi = (
-        f"#!/bin/bash\ntrap 'sleep 1; touch \"{marker}\"; exit 143' TERM\nsleep 30 &\nwait\n"
+        f"#!/bin/bash\ntrap 'sleep 1; touch \"{marker}\"; exit ${{TERM_STATUS:-143}}' TERM\n"
+        "sleep 30 &\nwait\n"
     )
     stand_in(work / "sherlock", "pixi", slow_pixi)
     assert submit(sherlock, "--resubmit", "2", "-R", str(work / "refs"), str(sheet)).returncode == 0
+    # No line continuations, which bash 4.4 (Perlmutter's) garbles in the job script's text.
+    assert "\\\n" not in script.read_text(), script.read_text()
+    # squeue reports the time left as LEFT, and the preemption time as PREEMPTED, or N/A.
+    cancelled = work / "cancelled.txt"
     job_tools = {
-        "squeue": '#!/bin/sh\necho "$LEFT"\n',
+        "squeue": (
+            '#!/bin/sh\ncase "$*" in *PreemptTime*) echo "${PREEMPTED:-N/A}" ;; '
+            '*) echo "$LEFT" ;; esac\n'
+        ),
         "sbatch": (
             f'#!/bin/sh\n{{ echo "GENESIS_RESUBMITS=$GENESIS_RESUBMITS"; printf \'%s\\n\' "$@"; }}'
-            f" > '{resubmitted}'\necho 43\n"
+            f" >> '{resubmitted}'\necho 43\n"
         ),
+        "scancel": f"#!/bin/sh\necho \"$@\" >> '{cancelled}'\n",
     }
     job_environment = host_environment(work / "job-tools", job_tools)
     job_environment["PATH"] = f"{work / 'job-tools'}:{sherlock['PATH']}"
@@ -630,6 +644,40 @@ exit "${EXIT:-0}"
     time.sleep(3)
     job_process.send_signal(signal.SIGTERM)
     assert job_process.wait(timeout=30) == 143 and not resubmitted.exists()
+
+    def preempt(**variables: str) -> tuple[int, str]:
+        """Run the job script, preempted: squeue reports a preemption time and the grace time."""
+        marker.unlink(missing_ok=True)
+        resubmitted.unlink(missing_ok=True)
+        cancelled.unlink(missing_ok=True)
+        process = subprocess.Popen(
+            ["bash", str(script)],
+            env={**job_environment, "SCRATCH": str(work / "scratch"), "SLURM_JOB_ID": "9",
+                 "LEFT": "0:55", "PREEMPTED": "2026-12-17T10:00:00", **variables},
+            cwd=work, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )  # fmt: skip
+        time.sleep(3)
+        process.send_signal(signal.SIGTERM)
+        output, _ = process.communicate(timeout=30)
+        return process.returncode, output
+
+    # Preempted, the job submits itself again at once, before the run has stopped, however many
+    # times it was preempted: it passes on the walltime resubmissions left, even none, and the
+    # time left (the grace time) does not have it submit another.
+    status, output = preempt(GENESIS_RESUBMITS="0")
+    assert status == 143 and "Preempted: submitted job 43" in output, (status, output)
+    resubmission = resubmitted.read_text().splitlines()
+    assert resubmission[0] == "GENESIS_RESUBMITS=0", resubmission
+    assert "--dependency=afterany:9" in resubmission, resubmission
+    assert resubmitted.stat().st_mtime <= marker.stat().st_mtime
+    assert not cancelled.exists()
+    status, output = preempt(GENESIS_RESUBMITS="2")
+    resubmissions = [line for line in resubmitted.read_text().splitlines() if "RESUBMITS" in line]
+    assert status == 143 and resubmissions == ["GENESIS_RESUBMITS=2"], (output, resubmissions)
+    # A run that finished meanwhile cancels the job submitted to resume it, which would rerun it.
+    status, output = preempt(TERM_STATUS="0")
+    assert status == 0 and cancelled.read_text().split() == ["43"], (status, output)
+    assert "cancelled job 43" in output, output
     stand_in(work / "sherlock", "pixi", pixi)
     # The job is named after the sheet's folder and basename, as the run is, so alike-named
     # sheets of different species are told apart; for a URL too.

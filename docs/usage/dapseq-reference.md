@@ -79,7 +79,7 @@ from `scripts/get-default-workspace.sh`, is `$SCRATCH/workspace` when `$SCRATCH`
 is set and `workspace/` in this repository otherwise; override it with
 `-w`/`--workspace`. A run folder contains:
 
-- `work/`: the Nextflow work directory, deleted when the run succeeds (`--keep-work` keeps it).
+- `work/`: the Nextflow work directory, deleted when the run succeeds (`--no-clean-work` keeps it).
 - `output/`: published results.
 - `trace/`: timestamped execution report, timeline, trace, and DAG files, and
   `samplesheet_TIMESTAMP.tsv`, the sheet the run read.
@@ -97,7 +97,7 @@ elsewhere. Like the sheet and `-w`, a relative `-R` resolves from your current f
 relative paths in Nextflow arguments resolve against the run folder. Nextflow keeps
 intermediate FASTQs and BAMs in the work directory, which `-resume` needs. The wrapper deletes it
 once a run succeeds, after summarizing the run's resources; a run that fails or is stopped keeps
-it, so `-resume` continues where it stopped. Pass `--keep-work` to keep it after success too,
+it, so `-resume` continues where it stopped. Pass `--no-clean-work` to keep it after success too,
 e.g. to inspect intermediates; resuming a run whose work was deleted reruns every task. A work
 directory that Nextflow arguments name (`-w`) is never deleted. Task scripts run with
 `bash -euxo pipefail`, so each task's `.command.log` records the commands it ran.

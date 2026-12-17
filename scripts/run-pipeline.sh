@@ -9,7 +9,7 @@ references=""
 persist_dir=""
 run_name=""
 workflow="dap-seq"
-chunk_size=0
+chunk_size=1000
 clean_work=true
 
 function usage {
@@ -26,7 +26,7 @@ Nextflow reads directly. Each run saves the sheet it used beside its trace files
 * If launching via pixi, be sure to use full paths.
 * A run that succeeds is summarized in resources_TIMESTAMP.tsv beside its trace files, with its
   trace files' timestamp (scripts/summarize-resources.sh); then its work folder is deleted,
-  unless --keep-work. Resuming it later reruns every task, as the cache refers to work deleted.
+  unless --no-clean-work. Resuming it later reruns every task, as the cache refers to work deleted.
   A run that fails or is stopped keeps its work folder, so that -resume continues it.
 
 ARGS:
@@ -53,10 +53,10 @@ ARGS:
         and their plan are kept in WORKSPACE/RUN_NAME/chunks/; a chunk that succeeds is marked
         there part-NNNN.done. The first chunk that fails stops the run; running the command
         again skips the chunks done and resumes the one that failed or was stopped. The same
-        sheet and chunk size are then needed, or another run name. 0 runs the whole sheet as
-        one run. Default: $chunk_size
+        sheet and chunk size are then needed, or another run name. A sheet that fits in one
+        chunk is an ordinary run; 0 runs the whole sheet as one run. Default: $chunk_size
     --clean-work: Delete a run's work folder once it succeeds (the default).
-    --keep-work: Keep a run's work folder when it succeeds. A work folder that Nextflow
+    --no-clean-work: Keep a run's work folder when it succeeds. A work folder that Nextflow
         arguments place elsewhere (-w, -work-dir) is always kept.
 EOF
 }
@@ -99,7 +99,7 @@ while (($# >= 1)); do
             clean_work=true
             shift 1
             ;;
-        --keep-work)
+        --no-clean-work)
             clean_work=false
             shift 1
             ;;
@@ -197,8 +197,14 @@ function run_forwarding {
 }
 
 run_folder="$workspace/$run_name"
+chunks="$run_folder/chunks"
+# A local sheet of at most chunk_size lines after its header fits in one chunk, unless the run
+# was split before; split-sheet.py then checks the sheet still matches.
+if ((chunk_size > 0)) && ! $remote_sheet && [[ ! -e $chunks/plan.tsv ]] &&
+    (($(wc -l < "$sheet") <= chunk_size)); then
+    chunk_size=0
+fi
 if ((chunk_size > 0)); then
-    chunks="$run_folder/chunks"
     count=$(pixi run --manifest-path "$repo_dir" \
         python "$script_dir/split-sheet.py" --chunk-size "$chunk_size" "$sheet" "$chunks" |
         tail -n 1)
@@ -208,9 +214,10 @@ if ((chunk_size > 0)); then
     fi
     if ((count > 1)); then
         # Each chunk is a run of its own, with these settings, one after another.
-        chunk_options=(-p "$profile" -w "$workspace" -R "$references" --workflow "$workflow")
+        chunk_options=(-p "$profile" -w "$workspace" -R "$references" --workflow "$workflow"
+            --chunk-size 0)
         if [[ -n $persist_dir ]]; then chunk_options+=(-P "$persist_dir"); fi
-        if ! $clean_work; then chunk_options+=(--keep-work); fi
+        if ! $clean_work; then chunk_options+=(--no-clean-work); fi
         number=0
         for part in "$chunks"/part-*.tsv; do
             number=$((number + 1))
@@ -282,7 +289,7 @@ fi
 if $clean_work && [[ -d $work ]]; then
     if $own_work; then
         rm -rf -- "$work"
-        printf 'Deleted the work folder %s (pass --keep-work to keep it)\n' "$work"
+        printf 'Deleted the work folder %s (pass --no-clean-work to keep it)\n' "$work"
     else
         printf 'Kept the work folder %s, which Nextflow arguments name\n' "$work"
     fi

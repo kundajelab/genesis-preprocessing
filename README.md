@@ -84,7 +84,7 @@ is `dap-seq` (the default), `atac-seq`, `scatac-seq`, `scatac-reads`, `rna-seq` 
 run works in `WORKSPACE/RUN_NAME/` and keeps its outputs and traces in `PERSIST_DIR/RUN_NAME/` (on
 Perlmutter, `$SCRATCH/workspace` and `$CFS/PROJECT/$USER/runs`), where a resource summary
 (`resources_TIMESTAMP.tsv`, with the trace files' timestamp) is written when it succeeds. Its
-`work/` folder is then deleted to keep scratch clean (`--keep-work` keeps it); a run that fails
+`work/` folder is then deleted to keep scratch clean (`--no-clean-work` keeps it); a run that fails
 or stops keeps it, for `-resume`. `pixi run submit-pipeline --help` lists the manager's options
 (walltime, QOS, log folder); the [cluster guide](docs/usage/clusters.md) covers references,
 images, accounts and QOS, how to [run on a whole node](docs/usage/clusters.md#run-on-a-whole-node)
@@ -185,7 +185,7 @@ pixi run pipeline-atac -w /tmp/genesis -n atac-A -R /data/references /data/atac.
 
 On a cluster, `-p nersc,test` (or your cluster's profile) does the same stub check through Slurm.
 A run that succeeds deletes its `work/` folder, so resuming it later reruns every task; pass
-`--keep-work` to keep it.
+`--no-clean-work` to keep it.
 
 ## Find and interpret your results
 
@@ -230,7 +230,7 @@ The [documentation index](docs/README.md) also links to reference material.
 | Problem | First step |
 | --- | --- |
 | `Missing input TSV` from `pixi run pipeline` | Pixi runs from the checkout folder: give absolute paths, or call `scripts/run-pipeline.sh` directly. |
-| A submitted run stops at its walltime | Submit it again with `-resume`; pass `-T` for a longer manager walltime, or `--resubmit N` to have it resubmit itself. |
+| A submitted run stops at its walltime | It resubmits itself once (`--resubmit N` for up to N times); after that, submit it again, or pass `-T` for a longer manager walltime. A preempted run (`-N -Q preempt`) resubmits itself every time. |
 | Images fail to pull on Perlmutter | Pulls run on the login node before submitting; check that Docker Hub is reachable and rerun. |
 | Reference or input checksum differs | Check which file changed. Preserve the old run and use a new input/run version. |
 | A resumed run repeats some tasks | Check changed inputs, code and reference-cache paths in the Nextflow trace. |
