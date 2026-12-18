@@ -18,8 +18,9 @@ include { QUANTIFY } from '../modules/dap-seq/quantify'
 def checkSamples(sheet, rows, references) {
     def header = ['sample_id', 'species', 'read1_url', 'read2_url', 'control_sample', 'reference_fasta']
     def columns = sheet.withReader { reader -> reader.readLine() }?.split('\t')?.toList()
-    if (columns != header) {
-        error("${params.input}: expected header ${header.join(' ')}")
+    // Curated sheets end with merge_group (genesis-curation #43); it is accepted but not used yet.
+    if (columns != header && columns != header + ['merge_group']) {
+        error("${params.input}: expected header ${header.join(' ')}, optionally followed by merge_group")
     }
     def referenceIds = [:]
     rows.each { row ->

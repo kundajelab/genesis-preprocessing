@@ -577,6 +577,19 @@ def check_star_rebuild(work: Path, sheet: Path, *, docker: bool) -> None:
         assert after == before
 
 
+def check_merge_group(work: Path, sheet: Path) -> None:
+    """Curated sheets end with a merge_group column, which is accepted and not yet used."""
+    lines = sheet.read_text().splitlines()
+    grouped = work / "merge-group.tsv"
+    grouped.write_text(
+        "".join(
+            f"{line}\t{'merge_group' if n == 0 else 'group1'}\n" for n, line in enumerate(lines)
+        )
+    )
+    case = launch_folder(work, "merge-group")
+    assert run_rna(case, grouped).returncode == 0
+
+
 def check_failures(work: Path, sheet: Path) -> None:
     """A rejected sheet stops before any task."""
     with sheet.open() as stream:
@@ -646,6 +659,7 @@ def main() -> None:
             ]
             if not docker:
                 phases.append(functools.partial(check_failures, work, sheet))
+                phases.append(functools.partial(check_merge_group, work, sheet))
             in_parallel(phases)
         label = "Real-tool (docker) RNA-seq" if docker else "RNA-seq Nextflow regression"
         print(f"{label} validation passed.", flush=True)
