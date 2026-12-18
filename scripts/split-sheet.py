@@ -11,8 +11,8 @@ sheet and chunk size match; otherwise the split is refused (exit status 2), sinc
 already run would no longer match.
 
 Rows that a workflow processes together stay in one chunk: a DAP-seq sample with its
-control_sample. Chunks follow the sheet's order, filled up to SAMPLES rows each; a group larger
-than SAMPLES gets a chunk of its own.
+control_sample, and the rows of a merge_group with their controls. Chunks follow the sheet's
+order, filled up to SAMPLES rows each; a group larger than SAMPLES gets a chunk of its own.
 """
 
 from __future__ import annotations
@@ -51,19 +51,27 @@ def find(parent: dict[str, str], name: str) -> str:
 
 
 def chunk_rows(header: list[str], rows: list[list[str]], chunk_size: int) -> list[list[int]]:
-    """Row indexes of each chunk, in sheet order; a sample stays with its control."""
+    """Row indexes of each chunk, in sheet order; a sample stays with its control and its
+    merge_group."""
     if "sample_id" not in header:
         raise SplitError("the sheet has no sample_id column")
     sample = header.index("sample_id")
     control = header.index("control_sample") if "control_sample" in header else None
+    group = header.index("merge_group") if "merge_group" in header else None
     ids = [row[sample] if sample < len(row) else "" for row in rows]
     parent = {name: name for name in ids}
-    if control is not None:
-        for name, row in zip(ids, rows, strict=True):
-            other = row[control] if control < len(row) else ""
-            # A control missing from the sheet is the workflow's to report.
-            if other not in NO_CONTROL and other in parent:
-                parent[find(parent, name)] = find(parent, other)
+    for name, row in zip(ids, rows, strict=True):
+        other = row[control] if control is not None and control < len(row) else ""
+        # A control missing from the sheet is the workflow's to report.
+        if other not in NO_CONTROL and other in parent:
+            parent[find(parent, name)] = find(parent, other)
+        # Each merge_group joins its rows through a key no sample_id can be. A blank one is the
+        # row's own sample_id, as in the workflows, which then refuse a group of that name.
+        if group is not None:
+            merge = (row[group] if group < len(row) else "") or name
+            key = f"\0{merge}"
+            parent.setdefault(key, key)
+            parent[find(parent, name)] = find(parent, key)
     # Groups in the order of their first row.
     groups: dict[str, list[int]] = {}
     for index, name in enumerate(ids):

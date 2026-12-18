@@ -26,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
+import pysam
 from genesis_tools.metadata import chromosome_sizes, infer_metadata, inspect_read_length
 from genesis_tools.samples import SAMPLE_HEADER, load_samples
 
@@ -137,9 +138,12 @@ def check_sheets(work: Path) -> None:
     assert sorted(sheets) == sorted(TEST_SHEETS), sorted(sheets)
     for workflow, sheet in sheets.items():
         schema = json.loads((ROOT / "assets" / f"{workflow}.samples.schema.json").read_text())
+        required = schema["items"]["required"]
         with sheet.open() as stream:
             reader = csv.DictReader(stream, delimiter="\t")
-            assert reader.fieldnames == schema["items"]["required"], sheet.name
+            # Every column but merge_group, the last, must have a value.
+            assert reader.fieldnames == [*required, "merge_group"], sheet.name
+            assert reader.fieldnames == list(schema["items"]["properties"]), sheet.name
             rows = list(reader)
         assert rows, sheet.name
         assert len({row["sample_id"] for row in rows}) == len(rows), sheet.name
@@ -147,7 +151,11 @@ def check_sheets(work: Path) -> None:
         assert {row["species"] for row in rows} <= TEST_SPECIES, sheet.name
         for row in rows:
             for column, rule in schema["items"]["properties"].items():
-                assert schema_accepts(row[column], rule), (sheet.name, row["sample_id"], column)
+                if column in required or row[column]:
+                    assert schema_accepts(row[column], rule), (sheet.name, row["sample_id"], column)
+        # Only DAP-seq merges samples; the other workflows refuse a merge_group of several rows.
+        groups = Counter(row["merge_group"] or row["sample_id"] for row in rows)
+        assert (max(groups.values()) > 1) == (workflow == "dap-seq"), sheet.name
     references = work / "sheet-references"
     references.mkdir()
     with sheets["dap-seq"].open() as stream:
@@ -159,6 +167,12 @@ def check_sheets(work: Path) -> None:
     controls = {row["control_sample"] for row in samples} - {"-"}
     assert controls, sheets["dap-seq"].name
     assert controls <= {row["sample_id"] for row in samples}, sheets["dap-seq"].name
+    # Merged experiments with one control and with several, which are merged too.
+    experiments: dict[str, set[str]] = {}
+    for row in samples:
+        if row["merge_group"] and row["merge_group"] != row["sample_id"]:
+            experiments.setdefault(row["merge_group"], set()).add(row["control_sample"])
+    assert {len(names) for names in experiments.values()} >= {1, 2}, experiments
     # Exercise control validation independently of the real sheets.
     good = {
         "sample_id": "sample",
@@ -195,6 +209,38 @@ def check_sheets(work: Path) -> None:
             "reference ID collision",
         ),
         ([], "no samples"),
+        ([{**good, "merge_group": "bad;group"}, control], "unsafe merge_group"),
+        ([{**good, "merge_group": "pair"}, {**control, "merge_group": "pair"}], "includes"),
+        ([good, {**good, "sample_id": "other", "merge_group": "sample"}, control], "also a"),
+        (
+            [
+                {**good, "merge_group": "exp"},
+                {
+                    **good,
+                    "sample_id": "other",
+                    "read2_url": "https://e/b",
+                    "control_sample": "pe_control",
+                    "merge_group": "exp",
+                },
+                control,
+                {**control, "sample_id": "pe_control", "read2_url": "https://e/b"},
+            ],
+            "mixes species, references or layouts",
+        ),
+        (
+            [
+                {**good, "merge_group": "exp"},
+                {
+                    **good,
+                    "sample_id": "other",
+                    "control_sample": "exp_control",
+                    "merge_group": "exp",
+                },
+                control,
+                {**control, "sample_id": "exp_control"},
+            ],
+            "merged control would be exp_control",
+        ),
     ]
     for rows, diagnostic in cases:
         write_sheet(sheet, rows)
@@ -988,6 +1034,160 @@ def check_peak_model_failure(work: Path, base_url: str) -> None:
     assert f"se_flat: no peaks called ({reason.strip()})" in log, log[-3000:]
 
 
+def task_folder(work: Path, row: dict[str, str]) -> Path:
+    """The work folder of a trace row's task; trace hashes abbreviate its second component."""
+    folder = work / "work" / row["hash"]
+    folders = list(folder.parent.glob(folder.name + "*"))
+    assert len(folders) == 1, folders
+    return folders[0]
+
+
+def check_merge_groups(work: Path, base_url: str, *, docker: bool) -> None:
+    """Rows sharing a merge_group are merged after alignment: the experiment's tracks, peaks and
+    scores are published under its name, called against its one control, or against its several
+    merged; its libraries keep their own QC, and its record lists them. With real tools, a
+    library whose download fails is left out of the merge, with a warning and its reason in the
+    record."""
+    case = work / "merge-groups"
+    case.mkdir()
+    (case / "references").symlink_to(work / "references", target_is_directory=True)
+    shutil.copyfile(work / "limits.config", case / "limits.config")
+    se = {"species": "Plant_SE", "read2_url": "-", "reference_fasta": "se.fa.gz"}
+    pe = {"species": "Plant_PE", "reference_fasta": "pe.fa.gz"}
+
+    def reads(sample: str) -> dict[str, str]:
+        return {"read1_url": f"{base_url}/{sample}/reads.fastq.gz"}
+
+    def mates(sample: str) -> dict[str, str]:
+        return {**reads(sample), "read2_url": f"{base_url}/{sample}/mate/reads.fastq.gz"}
+
+    rows = [
+        # Two SE treatments with different controls: their controls are merged too. The second
+        # control reuses the first's reads.
+        {"sample_id": "se_treatment", "control_sample": "se_control", "merge_group": "se_pair"},
+        {"sample_id": "se_second", "control_sample": "se_control_b", "merge_group": "se_pair"},
+        {"sample_id": "se_control", "control_sample": "-", **reads("se_control")},
+        {"sample_id": "se_control_b", "control_sample": "-", **reads("se_control")},
+        # Two PE treatments (the same reads) with one control, which is used as it is.
+        {"sample_id": "pe_treatment", "control_sample": "pe_control", "merge_group": "pe_pair"},
+        {"sample_id": "pe_again", "control_sample": "pe_control", "merge_group": "pe_pair"},
+        {"sample_id": "pe_control", "control_sample": "-", "merge_group": "pe_control"},
+    ]
+    for row in rows:
+        layout = se if row["sample_id"].startswith("se_") else pe
+        source = "pe_treatment" if row["sample_id"] == "pe_again" else row["sample_id"]
+        defaults = reads(source) if layout is se else mates(source)
+        row.update({**layout, **defaults, **row})
+    reason = ""
+    if docker:
+        corrupt = work / "inputs" / "merge-corrupt.fastq.gz"
+        corrupt.write_bytes(b"\x1f\x8b\x08\x00truncated")
+        url = f"{base_url}/{corrupt.name}"
+        reason = f"Download failed: read1: {url} is not a complete gzip file"
+        rows.append(
+            {
+                "sample_id": "se_bad",
+                "control_sample": "se_control",
+                "merge_group": "se_pair",
+                **se,
+                "read1_url": url,
+            }
+        )
+    sheet = case / "samples.tsv"
+    write_sheet(sheet, rows)
+    assert run_pipeline(case, sheet, docker=docker).returncode == 0
+    trace = trace_rows(case)
+    assert all(row["status"] == "COMPLETED" for row in trace if "(se_bad)" not in row["name"])
+    counts = Counter(row["name"].split(" ")[0] for row in trace if row["status"] == "COMPLETED")
+    # Libraries are aligned and checked on their own; experiments are tracked, peak-called and
+    # scored as one. Controls are tracked on their own; a merged control is only peak calling's.
+    assert counts["BWA_MEM3_ALIGN"] == counts["QC"] == 7, counts
+    assert counts["MERGE_SAMPLE_BAM"] == 4 and counts["TRACKS"] == 5, counts
+    assert counts["CALL_PEAKS"] == counts["QUANTIFY"] == 2, counts
+    names = {row["name"] for row in trace}
+    assert {f"TRACKS ({name})" for name in ("se_pair", "pe_pair", "se_control", "se_control_b",
+            "pe_control")} <= names, names  # fmt: skip
+    assert {"CALL_PEAKS (se_pair)", "CALL_PEAKS (pe_pair)"} <= names, names
+    merges = [task_folder(case, row) for row in trace if "MERGE_SAMPLE_BAM" in row["name"]]
+    expected = {
+        "pe_pair.primary.bam": ["pe_treatment.primary.bam", "pe_again.primary.bam"],
+        "pe_pair.qc.bam": ["pe_treatment.qc.bam", "pe_again.qc.bam"],
+        "se_pair.primary.bam": ["se_treatment.primary.bam", "se_second.primary.bam"],
+        "se_pair_control.primary.bam": ["se_control.primary.bam", "se_control_b.primary.bam"],
+    }
+    merged = {}
+    for folder in merges:
+        name = next(path.name for path in folder.glob("*.bam"))
+        merged[name] = folder
+        libraries = sorted(path.name for path in (folder / "libraries").iterdir())
+        assert libraries == sorted(expected[name]), (name, libraries)
+        if docker:
+            # In the sheet's order, which keeps the task's cache key from run to run.
+            inputs = " ".join(f"'libraries/{bam}'" for bam in expected[name])
+            command = (folder / ".command.sh").read_text()
+            assert f"-o '{name}##idx##{name}.bai' {inputs}" in command, command
+    assert sorted(merged) == sorted(expected), merged
+    for row in trace:
+        if row["name"].startswith("CALL_PEAKS "):
+            # The experiment and the control it is called against.
+            sample, control = {
+                "CALL_PEAKS (se_pair)": ("se_pair", "se_pair_control"),
+                "CALL_PEAKS (pe_pair)": ("pe_pair", "pe_control"),
+            }[row["name"]]
+            staged = sorted(path.name for path in task_folder(case, row).glob("*.bam"))
+            assert staged == sorted([f"{sample}.primary.bam", f"{control}.primary.bam"]), staged
+    output = run_folder(case) / "output"
+    for species, name, members, controls in (
+        ("Plant_SE", "se_pair", ["se_treatment", "se_second"], ["se_control", "se_control_b"]),
+        ("Plant_PE", "pe_pair", ["pe_treatment", "pe_again"], ["pe_control"]),
+    ):
+        folder = output / species / name
+        lines = [f"{member}\ttreatment\tincluded\t-" for member in members]
+        if docker and name == "se_pair":
+            lines.append(f"se_bad\ttreatment\tskipped\t{reason}")
+        lines += [f"{control}\tcontrol\tincluded\t-" for control in controls]
+        record = (folder / f"{name}.merge.tsv").read_text()
+        assert record == "sample_id\trole\tstatus\treason\n" + "".join(
+            f"{line}\n" for line in lines
+        )
+        assert (folder / f"{name}.macs3_peaks.narrowPeak.gz").is_file(), list(folder.iterdir())
+        assert (folder / f"{name}.peaks.RPM.tsv").is_file() and list(folder.glob("*.bw"))
+        for member in members:
+            # Each library keeps its own metadata and QC, but has no tracks or peaks of its own.
+            library = output / species / member
+            assert (library / f"{member}.metadata.tsv").is_file(), list(library.iterdir())
+            assert (library / f"{member}.qc.report.spp.tsv").is_file()
+            assert not list(library.glob("*.bw")) and not list(library.glob("*.macs3*"))
+    assert not (output / "Plant_SE" / "se_pair_control").exists()
+    log = (case / "nextflow-run.log").read_text()
+    if docker:
+        warning = f"se_pair: merged without its treatment se_bad: skipped ({reason})"
+        assert warning in log, log[-3000:]
+        # The merged BAMs hold every included library's reads, with their read groups.
+        for name, folder in merged.items():
+            bam = folder / name
+            sources = sorted(
+                path for path in (folder / "libraries").iterdir() if path.suffix == ".bam"
+            )
+            with pysam.AlignmentFile(str(bam)) as stream:
+                groups = sorted(group["ID"] for group in stream.header.to_dict()["RG"])
+                total = sum(1 for _ in stream)
+            expected_groups: list[str] = []
+            expected_total = 0
+            for path in sources:
+                with pysam.AlignmentFile(str(path)) as library:
+                    expected_groups += [group["ID"] for group in library.header.to_dict()["RG"]]
+                    expected_total += sum(1 for _ in library)
+            assert (groups, total) == (sorted(expected_groups), expected_total), name
+            assert total > 0 and (folder / f"{bam.name}.bai").stat().st_size > 0, name
+    else:
+        assert "merged without" not in log, log[-3000:]
+        # A resumed run merges nothing again: each experiment's libraries keep the sheet's order.
+        assert run_pipeline(case, sheet, resume=True).returncode == 0
+        resumed = trace_rows(case, "resume")
+        assert resumed and all(row["status"] == "CACHED" for row in resumed), resumed
+
+
 def check_bams(work: Path) -> None:
     """Read real BAMs to verify MAPQ-zero retention, flags, and untrimmed sequences."""
     images = dict(
@@ -1313,6 +1513,7 @@ def main() -> None:
             # Independent of each other, each in its own launch folder, so they run at once.
             phases: list[Callable[[], object]] = [
                 resume_and_report,
+                functools.partial(check_merge_groups, work, base_url, docker=args.docker),
                 functools.partial(check_reference_failures, work, sheet, docker=args.docker),
                 functools.partial(check_reference_rebuild, work, sheet, docker=args.docker),
             ]

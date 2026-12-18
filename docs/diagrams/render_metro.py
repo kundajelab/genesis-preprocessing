@@ -99,6 +99,7 @@ DAP_NODES = [
     ("GET_REFERENCES", 140, 690, "Reference FASTA", "Hash-checked reuse", "reference"),
     ("BWA_MEM3_INDEX", 370, 690, "bwa-mem3 index", "Verified products", "reference"),
     ("TRACKS", 1060, 690, "deepTools tracks", "BigWig signal", "tracks"),
+    ("MERGE_SAMPLE_BAM", 1060, 510, "Merge BAMs", "merge_group experiments", "reads"),
 ]
 DAP_EDGES = [
     edge("reads", [(140,330),(600,330),(830,330)], "Validated libraries download and align"),
@@ -120,6 +121,9 @@ DAP_EDGES = [
     edge("reference", [(140,510),(255,510),(255,735),(1405,735),(1405,330),(1290,330)], "Chromosome sizes bound quantification"),
     edge("tracks", [(1060,690),(1405,690),(1405,330),(1290,330)], "Coverage and chromosome bounds support quantification"),
     edge("qc", [(600,510),(485,510),(485,105),(1405,105),(1405,180),(1290,180)], "Metadata joins run-level reporting"),
+    edge("reads", [(830,330),(945,330),(945,510),(1060,510)], "An experiment's libraries are merged"),
+    edge("peaks", [(1060,510),(1175,510),(1175,330),(1060,330)], "Merged experiments are peak-called"),
+    edge("tracks", [(1060,510),(1175,510),(1175,690),(1060,690)], "Merged experiments are tracked"),
 ]
 ATAC_NODES = [
     ("samples",140,330,"Sample sheet","Paired-end libraries","reads"),
@@ -280,7 +284,7 @@ def main() -> None:
         ("", "GENESIS / DAP-seq", "Implemented workflow · raw-read QC · explicit controls and reference identity",
          DAP_NODES, DAP_EDGES,
          ["QC is diagnostic. FastQC warnings do not reject a dataset; SPP is reported separately.",
-          "Controls receive QC and tracks; treatments receive peaks and quantification. FASTQs and BAMs stay intermediate.",
+          "Libraries receive QC; a merge_group's libraries are merged for tracks, peaks and quantification. FASTQs and BAMs stay intermediate.",
           "Routes summarize data dependencies, not runtime. Crossings without a station do not join channels."],
          ["workflows/dap-seq.nf"]),
         ("_atac", "GENESIS / BULK ATAC", "Paired-end libraries · ENCODE-style filtering · separate biological replicates",

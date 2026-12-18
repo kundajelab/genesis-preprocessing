@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1480 870" role="img" aria-labelledby="title description">
 <title id="title">GENESIS / DAP-seq</title>
-<desc id="description">Implemented workflow · raw-read QC · explicit controls and reference identity. QC is diagnostic. FastQC warnings do not reject a dataset; SPP is reported separately. Controls receive QC and tracks; treatments receive peaks and quantification. FASTQs and BAMs stay intermediate. Routes summarize data dependencies, not runtime. Crossings without a station do not join channels.</desc>
+<desc id="description">Implemented workflow · raw-read QC · explicit controls and reference identity. QC is diagnostic. FastQC warnings do not reject a dataset; SPP is reported separately. Libraries receive QC; a merge_group&#x27;s libraries are merged for tracks, peaks and quantification. FASTQs and BAMs stay intermediate. Routes summarize data dependencies, not runtime. Crossings without a station do not join channels.</desc>
 <style>
     svg{--bg:#fbfcfe;--text:#172c3d;--muted:#536779;--panel:#e2e8ef;background:var(--bg);font-family:Arial,Helvetica,sans-serif}
     .title{font-size:32px;font-weight:700;letter-spacing:1px;fill:var(--text)}
@@ -56,6 +56,12 @@
 <path class="flow" style="animation-delay:-5s" d="M 1060 690 L 1391 690 Q 1405 690 1405 676 L 1405 344 Q 1405 330 1391 330 L 1290 330"/>
 <path id="route-18" class="line" stroke="#9260b7" d="M 600 510 L 499 510 Q 485 510 485 496 L 485 119 Q 485 105 499 105 L 1391 105 Q 1405 105 1405 119 L 1405 166 Q 1405 180 1391 180 L 1290 180"><title>Metadata joins run-level reporting</title></path>
 <path class="flow" style="animation-delay:-6s" d="M 600 510 L 499 510 Q 485 510 485 496 L 485 119 Q 485 105 499 105 L 1391 105 Q 1405 105 1405 119 L 1405 166 Q 1405 180 1391 180 L 1290 180"/>
+<path id="route-19" class="line" stroke="#087f8c" d="M 830 330 L 931 330 Q 945 330 945 344 L 945 496 Q 945 510 959 510 L 1060 510"><title>An experiment&#x27;s libraries are merged</title></path>
+<path class="flow" style="animation-delay:-7s" d="M 830 330 L 931 330 Q 945 330 945 344 L 945 496 Q 945 510 959 510 L 1060 510"/>
+<path id="route-20" class="line" stroke="#ce6030" d="M 1060 510 L 1161 510 Q 1175 510 1175 496 L 1175 344 Q 1175 330 1161 330 L 1060 330"><title>Merged experiments are peak-called</title></path>
+<path class="flow" style="animation-delay:-8s" d="M 1060 510 L 1161 510 Q 1175 510 1175 496 L 1175 344 Q 1175 330 1161 330 L 1060 330"/>
+<path id="route-21" class="line" stroke="#438362" d="M 1060 510 L 1161 510 Q 1175 510 1175 524 L 1175 676 Q 1175 690 1161 690 L 1060 690"><title>Merged experiments are tracked</title></path>
+<path class="flow" style="animation-delay:-9s" d="M 1060 510 L 1161 510 Q 1175 510 1175 524 L 1175 676 Q 1175 690 1161 690 L 1060 690"/>
 <g id="samples"><title>Sample sheet: SE / PE + controls</title>
 <circle class="station" cx="140" cy="330" r="9" stroke="#087f8c"/>
 <text class="label" text-anchor="middle" x="140" y="290">Sample sheet</text>
@@ -116,8 +122,12 @@
 <circle class="station" cx="1060" cy="690" r="9" stroke="#438362"/>
 <text class="label" text-anchor="middle" x="1060" y="650">deepTools tracks</text>
 <text class="detail" text-anchor="middle" x="1060" y="673">BigWig signal</text></g>
+<g id="MERGE_SAMPLE_BAM"><title>Merge BAMs: merge_group experiments</title>
+<circle class="station" cx="1060" cy="510" r="9" stroke="#087f8c"/>
+<text class="label" text-anchor="middle" x="1060" y="470">Merge BAMs</text>
+<text class="detail" text-anchor="middle" x="1060" y="493">merge_group experiments</text></g>
 <path d="M48 762 H1432" stroke="var(--panel)" stroke-width="2"/>
 <text class="note" x="48" y="798">QC is diagnostic. FastQC warnings do not reject a dataset; SPP is reported separately.</text>
-<text class="note" x="48" y="823">Controls receive QC and tracks; treatments receive peaks and quantification. FASTQs and BAMs stay intermediate.</text>
+<text class="note" x="48" y="823">Libraries receive QC; a merge_group&#x27;s libraries are merged for tracks, peaks and quantification. FASTQs and BAMs stay intermediate.</text>
 <text class="note" x="48" y="848">Routes summarize data dependencies, not runtime. Crossings without a station do not join channels.</text>
-<metadata>Genesis diagram schema 2; workflows/dap-seq.nf SHA256 d7e7796940837751fb72ea09bf8727a3ab5163e7da2352ba14886286ee9a4ef1; schematic animation.</metadata></svg>
+<metadata>Genesis diagram schema 2; workflows/dap-seq.nf SHA256 b68d26a8df764dc6e1c8965f5acad198269aae80ce2981c8b310de68a8693cfb; schematic animation.</metadata></svg>

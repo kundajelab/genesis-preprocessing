@@ -25,8 +25,8 @@ absolute paths.
 One row per paired-end library, with this exact tab-separated header:
 
 ```tsv
-sample_id	species	read1_url	read2_url	reference_fasta	reference_genes	organelle_contigs
-leaf_rep1	Arabidopsis_thaliana	https://example.org/rep1_1.fastq.gz	https://example.org/rep1_2.fastq.gz	TAIR10.fa.gz	TAIR10.genes.bed	ChrC,ChrM
+sample_id	species	read1_url	read2_url	reference_fasta	reference_genes	organelle_contigs	merge_group
+leaf_rep1	Arabidopsis_thaliana	https://example.org/rep1_1.fastq.gz	https://example.org/rep1_2.fastq.gz	TAIR10.fa.gz	TAIR10.genes.bed	ChrC,ChrM	leaf_rep1
 ```
 
 | Column | Meaning |
@@ -36,6 +36,7 @@ leaf_rep1	Arabidopsis_thaliana	https://example.org/rep1_1.fastq.gz	https://examp
 | `reference_fasta` | Gzipped FASTA in the references folder, cached as for DAP-seq |
 | `reference_genes` | BED6 gene or transcript intervals in the references folder, or `-` to skip TSS enrichment |
 | `organelle_contigs` | Comma-separated mitochondrial and plastid contig names, or `-` for none |
+| `merge_group` | Blank, or a name rows share to be merged into one sample; this workflow does not merge samples yet, so it refuses a name shared by several rows |
 
 Rows that share a reference must give the same `reference_genes` and
 `organelle_contigs`. The whole sheet is checked before any task starts, and a

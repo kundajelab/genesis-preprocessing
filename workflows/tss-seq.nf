@@ -2,6 +2,7 @@ nextflow.enable.dsl = 2
 
 include { validateParameters; paramsSummaryLog; samplesheetToList } from 'plugin/nf-schema'
 include { savedSampleSheet } from '../modules/common/sample_sheet'
+include { mergeGroupsOf ; refuseMergeGroups ; withoutMergeGroup } from '../modules/common/merge_samples'
 include { DOWNLOAD } from '../modules/common/download'
 include { FASTQC } from '../modules/common/fastqc'
 include { GET_REFERENCES } from '../modules/common/get_references'
@@ -38,7 +39,7 @@ def methodDefaults(method) {
 // reference IDs, and one annotation and organelle list per reference.
 def checkSamples(sheet, rows, references) {
     def header = ['sample_id', 'species', 'read1_url', 'read2_url', 'method', 'trim_5p', 'adapter_3p',
-                  'reference_fasta', 'reference_annotation', 'organelle_contigs']
+                  'reference_fasta', 'reference_annotation', 'organelle_contigs', 'merge_group']
     def columns = sheet.withReader { reader -> reader.readLine() }?.split('\t')?.toList()
     if (columns != header) {
         error("${params.input}: expected header ${header.join(' ')}")
@@ -102,6 +103,8 @@ workflow {
     def sheetRows = samplesheetToList(sheet, "${repoDir}/assets/tss-seq.samples.schema.json")
         .collect { row -> row[0] }
     checkSamples(sheet, sheetRows, referencesDir)
+    refuseMergeGroups(params.input, mergeGroupsOf(params.input, sheetRows), 'tss-seq')
+    sheetRows = sheetRows.collect { row -> withoutMergeGroup(row) }
     samples = channel.fromList(sheetRows.collect { row ->
         row + methodDefaults(row.method) + [
             ref_id: row.reference_fasta.replaceFirst(/\.(fa|fasta|fna)\.gz$/, ''),

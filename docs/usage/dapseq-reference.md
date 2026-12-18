@@ -12,9 +12,9 @@ calls MACS3 peaks against each treatment's assigned control, and quantifies peak
 The curated DAP sheets, one per species (`curated-sample-sheets/<Species>/dap-seq-curated.tsv`),
 are in the
 [Stanford-Genesis Hugging Face bucket](https://huggingface.co/buckets/Stanford-Genesis/genesis-curation).
-[`samplesheets/dap-seq-test.tsv`](../../samplesheets/dap-seq-test.tsv) has 24 of their libraries
-for testing: 12 Sorghum and A. thaliana treatments from 10 studies, each with its control, SE
-and PE. Use one sheet per analysis; [samplesheets/README.md](../../samplesheets/README.md)
+[`samplesheets/dap-seq-test.tsv`](../../samplesheets/dap-seq-test.tsv) has 27 of their libraries
+for testing: 14 Sorghum and A. thaliana treatments from 10 studies, each with its control, SE
+and PE, in 11 experiments, 3 of which merge 2 libraries. Use one sheet per analysis; [samplesheets/README.md](../../samplesheets/README.md)
 describes the references each needs.
 
 ## Install and run
@@ -55,7 +55,7 @@ pixi run submit-pipeline --workflow dap-seq -R /path/references /path/dap.tsv
 # Continue a previous run using Nextflow's task cache.
 pixi run submit-pipeline --workflow dap-seq -R /path/references /path/dap.tsv -resume
 
-# Debug locally with Docker on the test sheet (24 libraries, 70 GB of FASTQ).
+# Debug locally with Docker on the test sheet (27 libraries, 74 GB of FASTQ).
 pixi run pipeline --workflow dap-seq samplesheets/dap-seq-test.tsv
 ```
 
@@ -119,9 +119,10 @@ pixi run summarize-resources PERSIST_DIR/RUN_NAME
 The header and column order are fixed:
 
 ```tsv
-sample_id	species	read1_url	read2_url	control_sample	reference_fasta
-treatment	Arabidopsis_thaliana	https://example.org/treatment.fastq.gz	-	control	TAIR10.fa.gz
-control	Arabidopsis_thaliana	https://example.org/control.fastq.gz	-	-	TAIR10.fa.gz
+sample_id	species	read1_url	read2_url	control_sample	reference_fasta	merge_group
+tf_rep1	Arabidopsis_thaliana	https://example.org/tf_rep1.fastq.gz	-	control	TAIR10.fa.gz	tf
+tf_rep2	Arabidopsis_thaliana	https://example.org/tf_rep2.fastq.gz	-	control	TAIR10.fa.gz	tf
+control	Arabidopsis_thaliana	https://example.org/control.fastq.gz	-	-	TAIR10.fa.gz	control
 ```
 
 Use `-` for an absent mate or control. A mate URL selects paired-end processing.
@@ -131,8 +132,33 @@ reference, and layout. Controls receive alignment, QC, and tracks; treatments
 also receive peaks and quantification. Multiple treatments can share a control.
 The whole sheet is validated before any task starts: nf-schema checks it against
 `assets/dap-seq.samples.schema.json` (required values, patterns, unique sample IDs), then
-`workflows/dap-seq.nf` checks the exact header, the reference FASTAs, reference IDs and control
-assignments.
+`workflows/dap-seq.nf` checks the exact header, the reference FASTAs, reference IDs, control
+assignments and merge groups.
+
+### Merged experiments
+
+Treatments that share a `merge_group` are one experiment (a TF in one study: its replicates and
+re-sequenced runs), whose peaks are called once. A blank `merge_group` is the row's own
+`sample_id`, and a group of one row is analysed as before. Each library is downloaded, aligned
+and checked on its own (FastQC, metadata, SPP and alignment QC, MultiQC); then the experiment's
+main BAMs, and for paired-end libraries their read 1 BAMs, are merged (`MERGE_SAMPLE_BAM`,
+`samtools merge`), and the merged sample gets the tracks, peaks and scores, published under the
+`merge_group`. Its libraries get no tracks or peaks of their own.
+
+Peaks are called against the controls the experiment's rows name in `control_sample`: that
+control as it is, when they name one, or else all of them merged, as `<merge_group>_control`,
+which is used only for peak calling. Controls keep their own `merge_group` (blank, or their
+`sample_id`), and are tracked on their own as before. An experiment's treatments must share a
+species, reference and layout; a control may not share a `merge_group`, and a `merge_group` of
+several rows, or its merged control's name, may not be any row's `sample_id`.
+`scripts/split-sheet.py` keeps an experiment's rows, and their controls, in one chunk.
+
+A library skipped at download (below) is left out of its experiment's merge, with a warning in
+the log, and the rest are merged. Every experiment's `<merge_group>.merge.tsv` records its
+libraries, one per row: `sample_id`, `role` (`treatment` or `control`), `status` (`included`,
+`skipped`, or `missing` when the run stopped before the library was aligned) and the skip
+`reason`. An experiment with no treatment left is not merged, and one with no control left gets
+no peaks; both are warned about.
 
 For interspecies DAP, distinguish the TF-source organism from the organism whose DNA
 was assayed. The alignment reference must describe that DNA. Preserve the original
@@ -265,7 +291,9 @@ explicit NH fractional weighting when input alignments have valid NH tags.
 
 ## Outputs and resources
 
-Published results live at `WORKSPACE/RUN_NAME/output/<species>/<sample_id>/`:
+Published results live at `WORKSPACE/RUN_NAME/output/<species>/<sample_id>/`, or for a merged
+experiment's tracks, peaks and scores, and its `<merge_group>.merge.tsv`, at
+`WORKSPACE/RUN_NAME/output/<species>/<merge_group>/`:
 
 - FASTQ line counts, metadata, and alignment provenance TSVs.
 - Raw-read FastQC HTML/ZIP pairs and version files in `qc/fastqc/`, named

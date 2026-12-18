@@ -101,14 +101,17 @@ Small test sheets for every workflow are in [samplesheets/](samplesheets/README.
 ### DAP-seq
 
 ```tsv
-sample_id	species	read1_url	read2_url	control_sample	reference_fasta
-treatment	Arabidopsis_thaliana	https://example.org/treatment.fastq.gz	-	control	TAIR10.fa.gz
-control	Arabidopsis_thaliana	https://example.org/control.fastq.gz	-	-	TAIR10.fa.gz
+sample_id	species	read1_url	read2_url	control_sample	reference_fasta	merge_group
+tf_rep1	Arabidopsis_thaliana	https://example.org/tf_rep1.fastq.gz	-	control	TAIR10.fa.gz	tf
+tf_rep2	Arabidopsis_thaliana	https://example.org/tf_rep2.fastq.gz	-	control	TAIR10.fa.gz	tf
+control	Arabidopsis_thaliana	https://example.org/control.fastq.gz	-	-	TAIR10.fa.gz	control
 ```
 
 Use `-` for an absent mate or control. Each treatment's control must occur in the same sheet and
-match its species, reference and read layout. Treatments receive peaks and peak scores; controls
-receive QC and tracks. Peak calling uses MACS3 built from a pinned upstream revision; see
+match its species, reference and read layout. Treatments that share a `merge_group` are one
+experiment, merged after alignment; a blank `merge_group` is the row's own `sample_id`. Each
+experiment, or unmerged treatment, receives peaks and peak scores; each library receives QC, and
+controls and unmerged treatments receive tracks. Peak calling uses MACS3 built from a pinned upstream revision; see
 [MACS3 builds and resources](docs/usage/macs3.md). The [DAP-seq guide](docs/usage/dapseq-reference.md)
 has the complete sheet rules, reference setup, analysis choices and output definitions.
 
@@ -117,8 +120,8 @@ has the complete sheet rules, reference setup, analysis choices and output defin
 One row per paired-end library:
 
 ```tsv
-sample_id	species	read1_url	read2_url	reference_fasta	reference_genes	organelle_contigs
-leaf_rep1	Arabidopsis_thaliana	https://example.org/rep1_1.fastq.gz	https://example.org/rep1_2.fastq.gz	TAIR10.fa.gz	TAIR10.genes.bed	ChrC,ChrM
+sample_id	species	read1_url	read2_url	reference_fasta	reference_genes	organelle_contigs	merge_group
+leaf_rep1	Arabidopsis_thaliana	https://example.org/rep1_1.fastq.gz	https://example.org/rep1_2.fastq.gz	TAIR10.fa.gz	TAIR10.genes.bed	ChrC,ChrM	leaf_rep1
 ```
 
 Each library gets fragments, peaks, Tn5 cut-count tracks and QC. The
@@ -130,8 +133,8 @@ From published single-cell fragment files, such as 10x `fragments.tsv.gz`, and a
 library that assigns each barcode to a group (`--workflow scatac-seq`):
 
 ```tsv
-sample_id	species	fragments_url	cells_url	reference_fasta	reference_genes	organelle_contigs
-root_rep1	Arabidopsis_thaliana	https://example.org/rep1.fragments.tsv.gz	https://example.org/rep1.cells.tsv	TAIR10.fa.gz	TAIR10.genes.bed	Mt,Pt
+sample_id	species	fragments_url	cells_url	reference_fasta	reference_genes	organelle_contigs	merge_group
+root_rep1	Arabidopsis_thaliana	https://example.org/rep1.fragments.tsv.gz	https://example.org/rep1.cells.tsv	TAIR10.fa.gz	TAIR10.genes.bed	Mt,Pt	root_rep1
 ```
 
 When only raw 10x reads are published, `--workflow scatac-reads` downloads them from NCBI SRA,
@@ -146,8 +149,8 @@ Single- or paired-end libraries, their strandedness, and the reference's annotat
 GFF3 or GTF:
 
 ```tsv
-sample_id	species	read1_url	read2_url	strandedness	reference_fasta	reference_annotation	organelle_contigs
-leaf_rep1	Arabidopsis_thaliana	https://example.org/rep1_1.fastq.gz	https://example.org/rep1_2.fastq.gz	reverse	TAIR10.fa.gz	Araport11.gff3	ChrC,ChrM
+sample_id	species	read1_url	read2_url	strandedness	reference_fasta	reference_annotation	organelle_contigs	merge_group
+leaf_rep1	Arabidopsis_thaliana	https://example.org/rep1_1.fastq.gz	https://example.org/rep1_2.fastq.gz	reverse	TAIR10.fa.gz	Araport11.gff3	ChrC,ChrM	leaf_rep1
 ```
 
 Each library gets STAR alignments, featureCounts gene counts, a CPM track and QC, including
@@ -160,8 +163,8 @@ CAGE, nAnT-iCAGE, TSS-seq, oligo-capping, csRNA-seq, RAMPAGE or Smar2C2 librarie
 bases to trim from each read's start and the 3' adapter:
 
 ```tsv
-sample_id	species	read1_url	read2_url	method	trim_5p	adapter_3p	reference_fasta	reference_annotation	organelle_contigs
-wt_rep1	Arabidopsis_thaliana	https://example.org/wt1.fastq.gz	-	CAGE	9	TCGTATGCCGTCTTCTGCTTG	TAIR10.fa.gz	Araport11.gff3	ChrC,ChrM
+sample_id	species	read1_url	read2_url	method	trim_5p	adapter_3p	reference_fasta	reference_annotation	organelle_contigs	merge_group
+wt_rep1	Arabidopsis_thaliana	https://example.org/wt1.fastq.gz	-	CAGE	9	TCGTATGCCGTCTTCTGCTTG	TAIR10.fa.gz	Araport11.gff3	ChrC,ChrM	wt_rep1
 ```
 
 Each library gets per-base TSS tags on each strand, paraclu TSS clusters and QC. The

@@ -2,6 +2,7 @@ nextflow.enable.dsl = 2
 
 include { validateParameters; paramsSummaryLog; samplesheetToList } from 'plugin/nf-schema'
 include { savedSampleSheet } from '../modules/common/sample_sheet'
+include { mergeGroupsOf ; refuseMergeGroups ; withoutMergeGroup } from '../modules/common/merge_samples'
 include { DOWNLOAD } from '../modules/common/download'
 include { FASTQC } from '../modules/common/fastqc'
 include { GET_REFERENCES } from '../modules/common/get_references'
@@ -17,7 +18,7 @@ include { RNA_QC } from '../modules/rna-seq/rna_qc'
 // reference IDs, and one annotation and organelle list per reference.
 def checkSamples(sheet, rows, references) {
     def header = ['sample_id', 'species', 'read1_url', 'read2_url', 'strandedness', 'reference_fasta',
-                  'reference_annotation', 'organelle_contigs']
+                  'reference_annotation', 'organelle_contigs', 'merge_group']
     def columns = sheet.withReader { reader -> reader.readLine() }?.split('\t')?.toList()
     if (columns != header) {
         error("${params.input}: expected header ${header.join(' ')}")
@@ -75,6 +76,8 @@ workflow {
     def sheetRows = samplesheetToList(sheet, "${repoDir}/assets/rna-seq.samples.schema.json")
         .collect { row -> row[0] }
     checkSamples(sheet, sheetRows, referencesDir)
+    refuseMergeGroups(params.input, mergeGroupsOf(params.input, sheetRows), 'rna-seq')
+    sheetRows = sheetRows.collect { row -> withoutMergeGroup(row) }
     samples = channel.fromList(sheetRows.collect { row ->
         row + [ref_id: row.reference_fasta.replaceFirst(/\.(fa|fasta|fna)\.gz$/, ''),
                layout: row.read2_url == '-' ? 'SE' : 'PE',

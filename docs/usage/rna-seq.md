@@ -26,8 +26,8 @@ absolute paths.
 One row per library, with this exact tab-separated header:
 
 ```tsv
-sample_id	species	read1_url	read2_url	strandedness	reference_fasta	reference_annotation	organelle_contigs
-leaf_rep1	Arabidopsis_thaliana	https://example.org/rep1_1.fastq.gz	https://example.org/rep1_2.fastq.gz	reverse	TAIR10.fa.gz	Araport11.gff3	ChrC,ChrM
+sample_id	species	read1_url	read2_url	strandedness	reference_fasta	reference_annotation	organelle_contigs	merge_group
+leaf_rep1	Arabidopsis_thaliana	https://example.org/rep1_1.fastq.gz	https://example.org/rep1_2.fastq.gz	reverse	TAIR10.fa.gz	Araport11.gff3	ChrC,ChrM	leaf_rep1
 ```
 
 | Column | Meaning |
@@ -38,6 +38,7 @@ leaf_rep1	Arabidopsis_thaliana	https://example.org/rep1_1.fastq.gz	https://examp
 | `reference_fasta` | Gzipped FASTA in the references folder, cached as for DAP-seq |
 | `reference_annotation` | The annotation as published, GFF3 or GTF, optionally gzipped, in the references folder |
 | `organelle_contigs` | Comma-separated mitochondrial and plastid contig names, or `-` for none |
+| `merge_group` | Blank, or a name rows share to be merged into one sample; this workflow does not merge samples yet, so it refuses a name shared by several rows |
 
 Rows that share a reference must give the same `reference_annotation` and
 `organelle_contigs`. The whole sheet is checked before any task starts. Annotation

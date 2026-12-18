@@ -12,11 +12,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/split-sheet.py"
-HEADER = "sample_id\tspecies\tread1_url\tread2_url\tcontrol_sample\treference_fasta\n"
+HEADER = "sample_id\tspecies\tread1_url\tread2_url\tcontrol_sample\treference_fasta\tmerge_group\n"
 
 
-def row(sample: str, control: str = "-") -> str:
-    return f"{sample}\tZea_mays\thttps://example.org/{sample}.fastq.gz\t-\t{control}\tzm.fa.gz\n"
+def row(sample: str, control: str = "-", group: str = "") -> str:
+    url = f"https://example.org/{sample}.fastq.gz"
+    return f"{sample}\tZea_mays\t{url}\t-\t{control}\tzm.fa.gz\t{group}\n"
 
 
 def split(sheet: str | Path, folder: Path, size: int) -> subprocess.CompletedProcess[str]:
@@ -63,6 +64,32 @@ def check_chunks(work: Path) -> None:
     assert samples(folder / "part-0004.tsv") == ["t4"]
     plan = dict(line.split("\t") for line in (folder / "plan.tsv").read_text().splitlines())
     assert plan["chunk_size"] == "3" and plan["chunks"] == "4" and plan["samples"] == "8", plan
+
+
+def check_merge_groups(work: Path) -> None:
+    """The rows of a merge_group stay together, with their controls; blank is the row's own."""
+    sheet = work / "groups.tsv"
+    # e1 and e2 are one experiment, with controls c1 and c2, apart in the sheet; s1 names its
+    # own sample_id as its group, and s2 has none. x names s3's sample_id as its group, which the
+    # workflow refuses; they stay together so that it sees both.
+    sheet.write_text(
+        HEADER
+        + row("e1", "c1", "exp")
+        + row("s1", group="s1")
+        + row("c1", group="c1")
+        + row("s2")
+        + row("c2")
+        + row("e2", "c2", "exp")
+        + row("s3")
+        + row("x", group="s3")
+    )
+    folder = work / "groups"
+    result = split(sheet, folder, 2)
+    assert result.returncode == 0 and result.stdout == "3\n", result
+    # {e1, c1, c2, e2} has a chunk of its own, larger than the chunk size.
+    assert samples(folder / "part-0001.tsv") == ["e1", "c1", "c2", "e2"]
+    assert samples(folder / "part-0002.tsv") == ["s1", "s2"]
+    assert samples(folder / "part-0003.tsv") == ["s3", "x"]
 
 
 def check_order(work: Path) -> None:
@@ -158,12 +185,16 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="genesis-split-") as temporary:
         work = Path(temporary)
         check_chunks(work)
+        check_merge_groups(work)
         check_order(work)
         check_fits(work)
         check_plan(work)
         check_problems(work)
         check_url(work)
-    print("PASS: sheet chunks keep controls with samples, in order; plans reused or refused")
+    print(
+        "PASS: sheet chunks keep controls and merge groups with samples, in order; plans reused or "
+        "refused"
+    )
 
 
 if __name__ == "__main__":

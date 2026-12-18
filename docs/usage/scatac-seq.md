@@ -30,8 +30,8 @@ absolute paths.
 One row per library, with this exact tab-separated header:
 
 ```tsv
-sample_id	species	fragments_url	cells_url	reference_fasta	reference_genes	organelle_contigs
-root_rep1	Arabidopsis_thaliana	https://example.org/rep1.fragments.tsv.gz	https://example.org/rep1.cells.tsv	TAIR10.fa.gz	TAIR10.genes.bed	Mt,Pt
+sample_id	species	fragments_url	cells_url	reference_fasta	reference_genes	organelle_contigs	merge_group
+root_rep1	Arabidopsis_thaliana	https://example.org/rep1.fragments.tsv.gz	https://example.org/rep1.cells.tsv	TAIR10.fa.gz	TAIR10.genes.bed	Mt,Pt	root_rep1
 ```
 
 | Column | Meaning |
@@ -42,6 +42,7 @@ root_rep1	Arabidopsis_thaliana	https://example.org/rep1.fragments.tsv.gz	https:/
 | `reference_fasta` | Gzipped FASTA in the references folder, cached as for DAP-seq; the fragments must be on this assembly |
 | `reference_genes` | BED6 gene or transcript intervals in the references folder, or `-` to skip TSS enrichment |
 | `organelle_contigs` | Comma-separated mitochondrial and plastid contig names, or `-` for none |
+| `merge_group` | Blank, or a name rows share to be merged into one sample; this workflow does not merge samples yet, so it refuses a name shared by several rows |
 
 Rows that share a reference must give the same `reference_genes` and
 `organelle_contigs`, as in bulk ATAC. Each row is one library: libraries, and so
@@ -128,8 +129,8 @@ pixi run submit-pipeline --workflow scatac-reads -n scatac-B /path/scatac-reads.
 ```
 
 ```tsv
-sample_id	species	sra_runs	chemistry	cells_url	reference_fasta	reference_genes	organelle_contigs	barcode_whitelist
-root_rep1	Arabidopsis_thaliana	SRR12340627,SRR12340628	10x-atac-v1	-	Athaliana_447_TAIR10.fa.gz	Athaliana_447_Araport11.genes.bed	ChrC,ChrM	737K-cratac-v1.txt
+sample_id	species	sra_runs	chemistry	cells_url	reference_fasta	reference_genes	organelle_contigs	barcode_whitelist	merge_group
+root_rep1	Arabidopsis_thaliana	SRR12340627,SRR12340628	10x-atac-v1	-	Athaliana_447_TAIR10.fa.gz	Athaliana_447_Araport11.genes.bed	ChrC,ChrM	737K-cratac-v1.txt	root_rep1
 ```
 
 | Column | Meaning |

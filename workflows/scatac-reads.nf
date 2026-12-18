@@ -2,6 +2,7 @@ nextflow.enable.dsl = 2
 
 include { validateParameters; paramsSummaryLog; samplesheetToList } from 'plugin/nf-schema'
 include { savedSampleSheet } from '../modules/common/sample_sheet'
+include { mergeGroupsOf ; refuseMergeGroups ; withoutMergeGroup } from '../modules/common/merge_samples'
 include { GET_REFERENCES } from '../modules/common/get_references'
 include { MULTIQC_REPORT } from '../modules/common/multiqc_report'
 include { GET_CHROMAP_INDEX } from '../modules/scatac-seq/get_chromap_index'
@@ -46,7 +47,7 @@ def knownWhitelists() {
 // used by one library only.
 def checkSamples(sheet, rows, references) {
     def header = ['sample_id', 'species', 'sra_runs', 'chemistry', 'cells_url', 'reference_fasta',
-                  'reference_genes', 'organelle_contigs', 'barcode_whitelist']
+                  'reference_genes', 'organelle_contigs', 'barcode_whitelist', 'merge_group']
     def columns = sheet.withReader { reader -> reader.readLine() }?.split('\t')?.toList()
     if (columns != header) {
         error("${params.input}: expected header ${header.join(' ')}")
@@ -119,6 +120,8 @@ workflow {
     def sheetRows = samplesheetToList(sheet, "${repoDir}/assets/scatac-reads.samples.schema.json")
         .collect { row -> row[0] }
     checkSamples(sheet, sheetRows, referencesDir)
+    refuseMergeGroups(params.input, mergeGroupsOf(params.input, sheetRows), 'scatac-reads')
+    sheetRows = sheetRows.collect { row -> withoutMergeGroup(row) }
     samples = channel.fromList(sheetRows.collect { row ->
         row + [ref_id: row.reference_fasta.replaceFirst(/\.(fa|fasta|fna)\.gz$/, ''),
                organelles: row.organelle_contigs == '-' ? [] : row.organelle_contigs.tokenize(','),

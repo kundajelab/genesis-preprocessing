@@ -49,9 +49,9 @@ ARGS:
     --chunk-size: Run a sheet of more than this many samples in chunks of at most this many, one
         after another, each its own run RUN_NAME/part-NNNN (WORKSPACE/RUN_NAME/part-NNNN, with its
         output and trace files in PERSIST_DIR/RUN_NAME/part-NNNN), so that scratch holds one
-        chunk's work at a time. A DAP-seq sample stays in the chunk of its control. The chunks
-        and their plan are kept in WORKSPACE/RUN_NAME/chunks/; a chunk that succeeds is marked
-        there part-NNNN.done. The first chunk that fails stops the run; running the command
+        chunk's work at a time. A DAP-seq sample stays in the chunk of its control, and the rows
+        of a merge_group in one chunk. The chunks and their plan are kept in
+        WORKSPACE/RUN_NAME/chunks/; a chunk that succeeds is marked there part-NNNN.done. The first chunk that fails stops the run; running the command
         again skips the chunks done and resumes the one that failed or was stopped. The same
         sheet and chunk size are then needed, or another run name. A sheet that fits in one
         chunk is an ordinary run; 0 runs the whole sheet as one run. Default: $chunk_size

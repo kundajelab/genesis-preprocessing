@@ -38,6 +38,7 @@ HEADER = [
     "reference_fasta",
     "reference_genes",
     "organelle_contigs",
+    "merge_group",
 ]
 ADAPTER = "CTGTCTCTTATACACATCT"
 READ_LENGTH = 50
@@ -331,6 +332,12 @@ def check_failures(work: Path, sheet: Path) -> None:
         ("missing-genes", [{**rows[0], "reference_genes": "absent.bed"}], "annotation missing"),
         # Both rows use atac.fa.gz but name different organelles.
         ("organelles", [rows[0], {**rows[1], "organelle_contigs": "ChrM"}], "disagree on"),
+        # This workflow does not merge samples yet.
+        (
+            "merge-group",
+            [{**rows[0], "merge_group": "pair"}, {**rows[1], "merge_group": "pair"}],
+            "does not merge samples yet",
+        ),
     ):
         candidate = work / f"{suffix}.tsv"
         write_sheet(candidate, changed)

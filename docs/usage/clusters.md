@@ -100,7 +100,7 @@ pixi run submit-pipeline -N -Q preempt --workflow rna-seq /path/rna.tsv  # preem
 1000, one after another, each a run of its own, `RUN_NAME/part-NNNN`, with its output in
 `PERSIST_DIR/RUN_NAME/part-NNNN/`. Each chunk deletes its work folder when it succeeds, so scratch
 holds one chunk's work at a time (about 3 TB for 1000 RNA-seq samples). A DAP-seq sample stays in
-its control's chunk. Pass `--chunk-size N` (a `run-pipeline.sh` option, after `submit-pipeline`'s
+its control's chunk, and the rows of a `merge_group` in one chunk. Pass `--chunk-size N` (a `run-pipeline.sh` option, after `submit-pipeline`'s
 own) for another size, or `--chunk-size 0` to run the whole sheet as one run. A smaller sheet is
 one ordinary run. The chunks are kept in `WORKSPACE/RUN_NAME/chunks/`, where each chunk that
 succeeds is marked `part-NNNN.done`. The first chunk that fails stops the run; running it again
