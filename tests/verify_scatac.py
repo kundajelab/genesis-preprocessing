@@ -313,7 +313,7 @@ def check_results(work: Path, published: Path) -> None:
 
 
 def check_cut_sites(work: Path) -> None:
-    """Each fragment [s, e) gives Tn5 cuts at bases s and e - 1, the bases bulk ATAC counts."""
+    """Each fragment [s, e) gives Tn5 cuts at bases s and e (+4/-4), the bases bulk ATAC counts."""
     tasks = [
         row
         for row in trace_rows(work)
@@ -327,7 +327,7 @@ def check_cut_sites(work: Path) -> None:
         expected: Counter[tuple[str, int]] = Counter()
         for line in fragments.read_text().splitlines():
             contig, start, end = line.split("\t")[:3]
-            expected.update([(contig, int(start)), (contig, int(end) - 1)])
+            expected.update([(contig, int(start)), (contig, int(end))])
         (bam,) = folder.glob("*.cuts.bam")
         with pysam.AlignmentFile(str(bam)) as stream:
             cuts = Counter((read.reference_name, read.reference_start) for read in stream)
