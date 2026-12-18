@@ -24,9 +24,12 @@ def recordProducts(ref, chromSizes) {
 process BWA_MEM3_INDEX {
     // bwa-mem3 index builds the Sorghum reference (718 Mb) in 77 s on 1 thread, 46 s on 4, and 42 s
     // on 16: past 4, writing the FM-index takes most of the time. It peaks at ~14.5 bytes per
-    // reference base whatever the threads; ref.length is the summed chrom sizes.
+    // reference base whatever the threads; ref.length is the summed chrom sizes. Once both strands
+    // (2 * ref.length) pass 2^31 bases, its suffix array needs 64-bit entries: maize (2.18 Gb)
+    // asked for 48.6 GiB, ~24 bytes per base, and stops with exit 3 below that, which no retry
+    // doubles, so plan for it up front.
     cpus 4
-    memory { oomMemoryOf(task, 1.GB + 16.B * ref.length) }
+    memory { oomMemoryOf(task, 1.GB + (2 * ref.length < 2147483648L ? 16 : 25).B * ref.length) }
     time { retryTimeOf(task, 1.h * (1 + ref.length / 1e9)) }
     // Retry with twice the memory or time when an attempt ran out of it (modules/common/retry.nf).
     errorStrategy { retryErrorStrategy(task) }
