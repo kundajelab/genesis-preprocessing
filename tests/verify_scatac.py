@@ -39,6 +39,7 @@ HEADER = [
     "reference_fasta",
     "reference_genes",
     "organelle_contigs",
+    "merge_group",
 ]
 # Each group's cells are accessible at their own planted sites; genes start at each site.
 SITES = {
@@ -393,6 +394,12 @@ def check_failures(work: Path, sheet: Path) -> None:
         ("not-url", [{**rows[0], "cells_url": "cells.tsv"}], "cells_url must be an HTTP"),
         ("missing-genes", [{**rows[0], "reference_genes": "absent.bed"}], "annotation missing"),
         ("organelles", [rows[0], {**rows[1], "organelle_contigs": "-"}], "disagree on"),
+        # This workflow does not merge samples yet.
+        (
+            "merge-group",
+            [{**rows[0], "merge_group": "pair"}, {**rows[1], "merge_group": "pair"}],
+            "does not merge samples yet",
+        ),
     ):
         candidate = work / f"{suffix}.tsv"
         write_sheet(candidate, changed)

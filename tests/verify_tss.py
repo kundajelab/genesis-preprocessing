@@ -45,6 +45,7 @@ HEADER = [
     "reference_fasta",
     "reference_annotation",
     "organelle_contigs",
+    "merge_group",
 ]
 BARCODE = "ACGCAGCAG"
 ADAPTER = "TCGTATGCCGTCTTCTGCTTG"
@@ -342,6 +343,12 @@ def check_failures(work: Path, sheet: Path) -> None:
         ("organelles", [rows[0], {**rows[1], "organelle_contigs": "-"}], "disagree on"),
         ("smar-mates", [{**rows[3], "read2_url": "-"}], "takes both read1_url and read2_url"),
         ("cage-mates", [{**rows[0], "read2_url": rows[3]["read2_url"]}], "takes one FASTQ"),
+        # This workflow does not merge samples yet.
+        (
+            "merge-group",
+            [{**rows[0], "merge_group": "pair"}, {**rows[1], "merge_group": "pair"}],
+            "does not merge samples yet",
+        ),
     ):
         candidate = work / f"{suffix}.tsv"
         write_sheet(candidate, changed)

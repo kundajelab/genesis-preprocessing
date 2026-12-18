@@ -12,11 +12,14 @@ include { MULTIQC } from '../modules/dap-seq/multiqc'
 include { TRACKS } from '../modules/dap-seq/tracks'
 include { CALL_PEAKS } from '../modules/dap-seq/call_peaks'
 include { QUANTIFY } from '../modules/dap-seq/quantify'
+include { MERGE_SAMPLE_BAM ; mergeGroupsOf ; withoutMergeGroup } from '../modules/common/merge_samples'
 
 // Sheet rules a JSON schema cannot express: the exact columns, existing reference FASTAs,
-// distinct reference IDs and valid control assignments. Rows come from samplesheetToList.
+// distinct reference IDs, valid control assignments and merge groups (mergedExperiments). Rows
+// come from samplesheetToList. Returns the merged experiments.
 def checkSamples(sheet, rows, references) {
-    def header = ['sample_id', 'species', 'read1_url', 'read2_url', 'control_sample', 'reference_fasta']
+    def header = ['sample_id', 'species', 'read1_url', 'read2_url', 'control_sample', 'reference_fasta',
+                  'merge_group']
     def columns = sheet.withReader { reader -> reader.readLine() }?.split('\t')?.toList()
     if (columns != header) {
         error("${params.input}: expected header ${header.join(' ')}")
@@ -42,6 +45,85 @@ def checkSamples(sheet, rows, references) {
             error("${params.input}: invalid control ${row.control} for ${row.id}")
         }
     }
+    return mergedExperiments(rows, mergeGroupsOf(params.input, rows))
+}
+
+// The sheet's merged experiments: each merge_group of several rows, all treatments of one species,
+// reference and layout. Its peaks are called once, against the distinct controls its rows name in
+// control_sample: that control as it is, if there is one, or else all of them merged, as
+// GROUP_control. A control has its own merge_group, so a control used by several experiments is
+// merged into each, and still analysed on its own.
+def mergedExperiments(rows, groups) {
+    def experiments = groups.findAll { _name, members -> members.size() > 1 }
+        .collectEntries { name, members ->
+            if (members.any { row -> row.control == '-' }) {
+                error("${params.input}: merge_group ${name} includes a control; give each control " +
+                      "its own merge_group (an experiment's controls are those its rows name in " +
+                      "control_sample)")
+            }
+            if (members.collect { row -> [row.species, row.reference_fasta, row.read2_url == '-'] }
+                    .unique().size() > 1) {
+                error("${params.input}: merge_group ${name} mixes species, references or layouts")
+            }
+            def controls = members.collect { row -> row.control }.unique()
+            [(name): [species: members[0].species, treatments: members.collect { row -> row.id },
+                      controls: controls,
+                      control: controls.size() == 1 ? controls[0] : "${name}_control"]]
+        }
+    // A merged control publishes nothing, but its name must not be any other sample's.
+    def names = (rows.collect { row -> row.id } + experiments.keySet()) as Set
+    experiments.each { name, experiment ->
+        if (experiment.controls.size() > 1 && names.contains(experiment.control)) {
+            error("${params.input}: merge_group ${name}: its merged control would be " +
+                  "${experiment.control}, which the sheet already uses")
+        }
+    }
+    return experiments
+}
+
+// One merged experiment once each of its libraries was aligned or skipped (DOWNLOAD), from its
+// [role, outcome] pairs: the treatments and controls to merge, in sheet order, which keeps the
+// merges' cache keys from run to run, and the record of every library: included, skipped (with
+// DOWNLOAD's reason) or missing (neither aligned nor skipped, as when the run stopped early), with
+// a warning for each library left out.
+def experimentPlan(name, experiment, parts) {
+    def outcomes = parts.collectEntries { _role, outcome -> [(outcome.meta.id): outcome] }
+    def record = ['sample_id\trole\tstatus\treason']
+    def warnings = []
+    def hasMissing = false
+    def included = { ids, role ->
+        ids.findAll { id ->
+            def outcome = outcomes[id]
+            def status = outcome == null ? 'missing' : (outcome.bams ? 'included' : 'skipped')
+            if (status == 'missing') {
+                hasMissing = true
+            }
+            def reason = outcome?.reason?.replace('\t', ' ') ?: '-'
+            record << [id, role, status, reason].join('\t')
+            if (status != 'included') {
+                warnings << "${name}: merged without its ${role} ${id}: ${status}" +
+                    (outcome?.reason ? " (${outcome.reason})" : '') + "; see ${name}.merge.tsv"
+            }
+            status == 'included'
+        }.collect { id -> outcomes[id] }
+    }
+    def treatments = included.call(experiment.treatments, 'treatment')
+    def controls = included.call(experiment.controls, 'control')
+    if (hasMissing) {
+        warnings << "${name}: not merged: run stopped before all libraries completed"
+    } else if (!treatments) {
+        warnings << "${name}: not merged: none of its treatments was aligned; see ${name}.merge.tsv"
+    } else if (!controls) {
+        warnings << "${name}: no peaks called: none of its controls was aligned; see ${name}.merge.tsv"
+    }
+    [name: name, experiment: experiment, treatments: treatments, controls: controls,
+     hasMissing: hasMissing, record: record.join('\n') + '\n', warnings: warnings]
+}
+
+// The meta map of libraries merged into the sample ID, with what later steps read from it.
+def mergedMeta(id, library, control, members) {
+    [id: id, species: library.species, control: control, reference_fasta: library.reference_fasta,
+     ref_id: library.ref_id, layout: library.layout, genome_size: library.genome_size, members: members]
 }
 
 workflow {
@@ -88,7 +170,8 @@ workflow {
     // Validate the whole sheet before any task starts, so a bad sheet downloads nothing.
     def sheetRows = samplesheetToList(sheet, "${repoDir}/assets/dap-seq.samples.schema.json")
         .collect { row -> row[0] }
-    checkSamples(sheet, sheetRows, referencesDir)
+    def experiments = checkSamples(sheet, sheetRows, referencesDir)
+    sheetRows = sheetRows.collect { row -> withoutMergeGroup(row) }
     samples = channel.fromList(sheetRows.collect { row ->
         row + [ref_id: row.reference_fasta.replaceFirst(/\.(fa|fasta|fna)\.gz$/, ''),
                layout: row.read2_url == '-' ? 'SE' : 'PE']
@@ -104,9 +187,11 @@ workflow {
     indexes = GET_REFERENCES.out.indexes
     // Parameters given on the command line arrive as strings.
     DOWNLOAD(samples)
-    // A treatment whose control was skipped (DOWNLOAD) has no peaks.
+    // A treatment whose control was skipped (DOWNLOAD) has no peaks. A merged experiment's record
+    // reports its skipped libraries (experimentPlan).
+    def merged = experiments.values().collectMany { experiment -> experiment.treatments } as Set
     DOWNLOAD.out.failures.subscribe { meta, _reason ->
-        sheetRows.findAll { row -> row.control == meta.id }.each { row ->
+        sheetRows.findAll { row -> row.control == meta.id && !merged.contains(row.id) }.each { row ->
             log.warn("${row.id}: no peaks called: its control ${meta.id} was skipped")
         }
     }
@@ -142,7 +227,6 @@ workflow {
         .map { _refId, meta, reads, metadata, _ref, index -> tuple(meta, reads, metadata, index) }
     BWA_MEM3_ALIGN(alignmentInputs, bwaOptions, params.spp_read_length)
     aligned = BWA_MEM3_ALIGN.out.aligned
-    mainBams = aligned.map { meta, bam, bai, _qcBam, _qcBai -> tuple(meta, bam, bai) }
     sppBams = BWA_MEM3_ALIGN.out.spp.map { meta, sppBam -> tuple(meta.id, sppBam) }
     qcInputs = aligned
         .map { meta, bam, bai, qcBam, qcBai -> tuple(meta.id, meta, bam, bai, qcBam, qcBai) }
@@ -198,7 +282,86 @@ workflow {
     MULTIQC(multiqcFiles, multiqcSamples, reportProvenance,
             file("${repoDir}/multiqc_config.yaml"),
             file("${repoDir}/genesis_tools/src/genesis_tools/multiqc_reporting.py"))
-    TRACKS(aligned)
+    // Each merged experiment's libraries, aligned or skipped, gathered once all have arrived; a
+    // control can be in several experiments. remainder keeps an experiment that never got them all.
+    def roles = [:]
+    experiments.each { name, experiment ->
+        experiment.treatments.each { id -> roles[id] = (roles[id] ?: []) + [[name, 'treatment']] }
+        experiment.controls.each { id -> roles[id] = (roles[id] ?: []) + [[name, 'control']] }
+    }
+    plans = aligned
+        .map { meta, bam, bai, qcBam, qcBai ->
+            tuple(meta.id, [meta: meta, bams: [bam, bai, qcBam, qcBai]])
+        }
+        .mix(DOWNLOAD.out.failures.map { meta, reason ->
+            tuple(meta.id, [meta: meta, reason: reason.text.trim()])
+        })
+        .flatMap { id, outcome ->
+            (roles[id] ?: []).collect { name, role ->
+                def experiment = experiments[name]
+                def size = experiment.treatments.size() + experiment.controls.size()
+                tuple(groupKey(name, size), role, outcome)
+            }
+        }
+        .groupTuple(remainder: true)
+        .map { key, partRoles, outcomes ->
+            def name = key.toString()
+            experimentPlan(name, experiments[name], [partRoles, outcomes].transpose())
+        }
+    // Each experiment's record goes beside its outputs, its warnings in the log. Skip writing a
+    // merge record or launching MERGE_SAMPLE_BAM if the run stopped before every member arrived.
+    plans.subscribe { plan ->
+        if (!plan.hasMissing) {
+            def folder = "${params.publish_base}/output/${plan.experiment.species}/${plan.name}"
+            def record = file("${folder}/${plan.name}.merge.tsv")
+            record.parent.mkdirs()
+            record.text = plan.record
+        }
+        plan.warnings.each { warning -> log.warn(warning) }
+    }
+    // An experiment merges its treatments' main and, for paired-end, read 1 BAMs, and its controls'
+    // main BAMs when it has several.
+    mergeInputs = plans.filter { plan -> !plan.hasMissing && plan.treatments }.flatMap { plan ->
+        def first = plan.treatments[0].meta
+        def members = plan.treatments.collect { library -> library.meta.id }
+        def meta = mergedMeta(plan.name, first, plan.experiment.control, members)
+        def inputs = [tuple(meta, "${plan.name}.primary.bam",
+                            plan.treatments.collect { library -> library.bams[0] })]
+        if (first.layout == 'PE') {
+            inputs << tuple(meta, "${plan.name}.qc.bam",
+                            plan.treatments.collect { library -> library.bams[2] })
+        }
+        if (plan.experiment.controls.size() > 1 && plan.controls) {
+            def control = plan.experiment.control
+            def controlMeta = mergedMeta(control, plan.controls[0].meta, '-',
+                                         plan.controls.collect { library -> library.meta.id })
+            inputs << tuple(controlMeta, "${control}.primary.bam",
+                            plan.controls.collect { library -> library.bams[0] })
+        }
+        inputs
+    }
+    MERGE_SAMPLE_BAM(mergeInputs)
+    mergedBams = MERGE_SAMPLE_BAM.out.bam.branch { _meta, bam, _bai ->
+        readOne: bam.name.endsWith('.qc.bam')
+        main: true
+    }
+    // NOTE: a single-end library's read 1 BAM is its main BAM, which TRACKS reads only for
+    // paired-end samples. A merged single-end sample passes its first library's as a stand-in:
+    // its own main BAM, staged twice under one name, would collide.
+    readOneBams = mergedBams.readOne.map { meta, bam, bai -> tuple(meta.id, bam, bai) }
+        .mix(plans.filter { plan -> plan.treatments && plan.treatments[0].meta.layout == 'SE' }
+            .map { plan -> tuple(plan.name, plan.treatments[0].bams[2], plan.treatments[0].bams[3]) })
+    mergedTreatments = mergedBams.main.filter { meta, _bam, _bai -> meta.control != '-' }
+        .map { meta, bam, bai -> tuple(meta.id, meta, bam, bai) }
+        .join(readOneBams, by: 0, failOnDuplicate: true, failOnMismatch: true)
+        .map { _id, meta, bam, bai, qcBam, qcBai -> tuple(meta, bam, bai, qcBam, qcBai) }
+    // The samples analysed: each library not merged into an experiment (controls included), and
+    // each merged experiment. Merged controls are only peak calling's.
+    analysed = aligned.filter { meta, _bam, _bai, _qcBam, _qcBai -> !merged.contains(meta.id) }
+        .mix(mergedTreatments)
+    TRACKS(analysed)
+    mainBams = analysed.map { meta, bam, bai, _qcBam, _qcBai -> tuple(meta, bam, bai) }
+        .mix(mergedBams.main.filter { meta, _bam, _bai -> meta.control == '-' })
     treatments = mainBams.filter { meta, _bam, _bai -> meta.control != '-' }
         .map { meta, bam, bai -> tuple(meta.control, meta, bam, bai) }
     controls = mainBams.filter { meta, _bam, _bai -> meta.control == '-' }

@@ -6,13 +6,14 @@ types, to fit task limits and retries. Their rows are copied unchanged from the 
 in the [Stanford-Genesis Hugging Face
 bucket](https://huggingface.co/buckets/Stanford-Genesis/genesis-curation)
 (`curated-sample-sheets/<Species>/<modality>-curated.tsv`), which list every public library
-found for each workflow and the reasons others were left out. Sorghum comes first; where it has
-few libraries, A. thaliana fills the rest. Read URLs point to ENA over HTTPS, or to GSA (China)
-for CRA studies; the scATAC sheet lists SRA runs.
+found for each workflow and the reasons others were left out. Their last column, `merge_group`,
+names the rows merged into one sample; only DAP-seq experiments share one. Sorghum comes first;
+where it has few libraries, A. thaliana fills the rest. Read URLs point to ENA over HTTPS, or to
+GSA (China) for CRA studies; the scATAC sheet lists SRA runs.
 
 | Sheet | Libraries | FASTQ | What it covers |
 | --- | ---: | ---: | --- |
-| `dap-seq-test.tsv` | 24 | 70 GB | 8 Sorghum and 16 A. thaliana libraries from 10 studies: 12 treatments, each with its control; SE and PE, 0.05-9.7 GB per library |
+| `dap-seq-test.tsv` | 27 | 74 GB | 9 Sorghum and 18 A. thaliana libraries from 10 studies: 14 treatments, each with its control, in 11 experiments; 3 experiments merge 2 libraries each (`merge_group`), one against its libraries' shared control and two against their 2 controls merged; SE and PE, 0.05-9.7 GB per library |
 | `atac-seq-test.tsv` | 24 | 123 GB | 6 Sorghum (leaf, 3 studies) and 18 A. thaliana (one per study, several tissues); spans size, TSS enrichment and organelle fraction; 5 libraries download from GSA; 0.05-38 GB |
 | `rna-seq-test.tsv` | 20 | 208 GB | Sorghum, 16 projects; SE and PE; `reverse`, `forward` and `unstranded`; 0.21-72 GB |
 | `tss-seq-test.tsv` | 24 | 36 GB | A. thaliana (Sorghum has no curated TSS libraries), all SE: 9 CAGE and 5 each of nAnT-iCAGE, TSS-seq and csRNA-seq; 0.39-7.8 GB |

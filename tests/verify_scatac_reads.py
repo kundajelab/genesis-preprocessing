@@ -52,6 +52,7 @@ HEADER = [
     "reference_genes",
     "organelle_contigs",
     "barcode_whitelist",
+    "merge_group",
 ]
 COMPLEMENT = str.maketrans("ACGT", "TGCA")
 
@@ -441,6 +442,12 @@ def check_failures(work: Path, sheet: Path) -> None:
         ("cells", [{**rows[0], "cells_url": "cells.tsv"}], "cells_url must be"),
         ("shared-run", [rows[0], {**rows[1], "sra_runs": "SRR0000002"}], "is listed for both"),
         ("organelles", [rows[0], {**rows[1], "organelle_contigs": "-"}], "disagree on"),
+        # This workflow does not merge samples yet.
+        (
+            "merge-group",
+            [{**rows[0], "merge_group": "pair"}, {**rows[1], "merge_group": "pair"}],
+            "does not merge samples yet",
+        ),
     ):
         candidate = work / f"{suffix}.tsv"
         write_sheet(candidate, changed)
