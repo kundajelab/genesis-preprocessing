@@ -7,8 +7,8 @@
 #
 # When the locator itself fails (it answered 500 and 503 for every run in December 2026), the
 # run is fetched from its link in NCBI's public bucket on AWS, SRA_DIRECT_URL followed by
-# RUN/RUN (default https://sra-pub-run-odp.s3.amazonaws.com/sra/), the bucket the locator's
-# s3.us-east-1 links point to, and checked against the size the bucket gives, since only the
+# /RUN/RUN (default https://sra-pub-run-odp.s3.amazonaws.com/sra), the bucket the locator's
+# s3.us-east-1 links point to, and checked against the nonzero size the bucket gives, since only the
 # locator has the MD5. A run the locator answers for but lists no .sra file is not looked for there.
 #
 # Exits 0 when fetched. Exits 2 when the run is unavailable (the locator fails and the bucket has
@@ -49,14 +49,15 @@ if located=$(curl --fail --silent --show-error --location --connect-timeout 60 \
         sed 's/^"link": *"//; s/"$//') || true
     [[ -n $md5 && -n $link ]] || unavailable "NCBI's locator gave no MD5 or link"
 else
-    link="${SRA_DIRECT_URL:-https://sra-pub-run-odp.s3.amazonaws.com/sra/}$run/$run"
+    direct="${SRA_DIRECT_URL:-https://sra-pub-run-odp.s3.amazonaws.com/sra}"
+    link="${direct%/}/$run/$run"
     # The size of the last response, after any redirects. curl prints a failed response's
     # headers too, so its status is checked before they are read.
     headers=$(curl --fail --silent --show-error --location --head --connect-timeout 60 \
         --retry 3 --retry-delay 10 "$link") || unavailable "NCBI's locator failed"
     size=$(tr -d '\r' <<< "$headers" |
         awk 'tolower($1) == "content-length:" { n = $2 } END { print n }')
-    [[ $size =~ ^[0-9]+$ ]] || unavailable "NCBI's locator failed"
+    [[ $size =~ ^[1-9][0-9]*$ ]] || unavailable "NCBI's locator failed"
     printf "%s: NCBI's locator failed; fetching %s\n" "$run" "$link" >&2
 fi
 
