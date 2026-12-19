@@ -80,6 +80,8 @@ def nextflow(
     first = f"{tools}:" if tools else ""
     environment = {
         **os.environ,
+        # sra-fetch's fallback bucket when the locator fails: a closed port, so tests stay offline.
+        "SRA_DIRECT_URL": "http://127.0.0.1:9/",
         **(extra_environment or {}),
         # Nextflow adds the main script's bin/ to PATH, and harnesses are in tests/.
         "PATH": f"{first}{ROOT / 'workflows/bin'}:{Path(sys.executable).parent}:"

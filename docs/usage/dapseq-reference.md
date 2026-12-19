@@ -156,7 +156,10 @@ fetched from its URLs instead, with a warning and the reason in the run's log;
 any other conversion failure stops the run. `DOWNLOAD_URLS` fetches those samples,
 and all others, from their URLs as given, up to eight samples at once, since ENA
 refuses clients with too many connections; mates with matching basenames are fine.
-`--sra_locate_url` sets NCBI's locator. A URL that fails is fetched from its alternatives in
+`--sra_locate_url` sets NCBI's locator. If the locator itself fails, the run is fetched from
+NCBI's public bucket on AWS (`https://sra-pub-run-odp.s3.amazonaws.com/sra/RUN/RUN`, or the
+`SRA_DIRECT_URL` environment variable's prefix) and checked against the bucket's size instead of
+NCBI's MD5. A URL that fails is fetched from its alternatives in
 `--url_alternatives`, comma-separated `PREFIX=ALTERNATIVE` pairs; by default CNCB's FTP server
 for its HTTPS one (`download.cncb.ac.cn` and `download.big.ac.cn`), the same files. A mate's URLs
 are tried in turn, in rounds, for up to an hour without progress per attempt, so a server that
