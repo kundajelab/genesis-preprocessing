@@ -340,7 +340,8 @@ def check_retry_policy(work: Path) -> None:
     command then exits 1, or one that waits for killed workers reaches the time limit (140), and
     either is retried with twice the memory only with that report. Otherwise a 140, Slurm's
     time limit report, or a 143 from an attempt that ran to its time limit (the local executor's
-    SIGTERM), is retried with twice the time.
+    SIGTERM, or no exit status at all when the task ran in a container), is retried with twice
+    the time.
     """
     logs = work / "logs"
     oom = "[2026-11-08T04:24:28.700] error: Detected 1 oom_kill event in StepId=1.batch.\n"

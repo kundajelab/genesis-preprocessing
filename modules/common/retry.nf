@@ -75,11 +75,14 @@ def ranToTimeLimit(trace) {
 // with Slurm's report in its log. The local executor instead stops a task that exceeds its time
 // with SIGTERM, on which the job script exits 143; so would Slurm's own SIGTERM at the limit. A
 // task cancelled by hand (scancel, Ctrl-C) exits 143 too, so a 143 counts only when the attempt
-// ran to its time limit (ranToTimeLimit, from trace: the attempt's trace record). Not when it also
+// ran to its time limit (ranToTimeLimit, from trace: the attempt's trace record). So does an
+// attempt with no exit status (Integer.MAX_VALUE) that ran to its limit: the local executor stops a
+// containerized task (podman-hpc) before it records one, so its retry would otherwise get the
+// same time, as for a system termination, and time out again. Not when it also
 // ran out of memory (see wasOutOfMemory): a program can wait for workers killed for memory until
 // the time limit, and more time would not help it.
 def wasOutOfTime(exitStatus, workDir, trace = null) {
-    def stoppedAtLimit = exitStatus == 143 && ranToTimeLimit(trace)
+    def stoppedAtLimit = exitStatus in [143, Integer.MAX_VALUE] && ranToTimeLimit(trace)
     !wasOutOfMemory(exitStatus, workDir) &&
         (exitStatus == 140 || stoppedAtLimit || slurmReportedTimeLimit(workDir))
 }

@@ -93,7 +93,8 @@ def checkFunctions(logs) {
         results << report("ranToTimeLimit(${trace})", ranToTimeLimit(trace), want)
     }
     [[143, 'other', atLimit, true], [143, 'other', early, false], [143, 'other', null, false],
-     [143, 'oom', atLimit, false], [1, 'other', atLimit, false], [140, 'other', early, true]].each { status, dir, trace, want ->
+     [143, 'oom', atLimit, false], [1, 'other', atLimit, false], [140, 'other', early, true],
+     [unknown, 'missing', atLimit, true], [unknown, 'missing', early, false]].each { status, dir, trace, want ->
         results << report("wasOutOfTime(${status}, ${dir}, ${trace})", wasOutOfTime(status, "${logs}/${dir}", trace), want)
     }
     [[unknown, 'other', true], [unknown, 'missing', true], [unknown, 'timeout', false],
@@ -133,6 +134,11 @@ def checkFunctions(logs) {
     def afterLocal = [previousTrace: atLimit + [workdir: "${logs}/missing"], exitStatus: 143]
     results << report('time after a local time limit', retryTimeOf(afterLocal, 5.h), 6.s)
     results << report('time after a cancellation', retryTimeOf(afterLocal + [previousTrace: early + [workdir: "${logs}/missing"]], 5.h), 3.s)
+    // A containerized task the local executor stopped at its time limit records no exit status.
+    def stoppedInContainer = stoppedLocally + [exitStatus: unknown]
+    results << report('retry a local time limit without exit status', retryErrorStrategy(stoppedInContainer), 'retry')
+    def afterContainer = [previousTrace: atLimit + [workdir: "${logs}/missing"], exitStatus: unknown]
+    results << report('time after a local time limit without exit status', retryTimeOf(afterContainer, 5.h), 6.s)
     def unknownTimeout = timedOut + [exitStatus: unknown, time: 48.h]
     results << report('timeout without exit status at the time ceiling', retryErrorStrategy(unknownTimeout), 'terminate')
     println "RESULT ${results.count { r -> !r }} wrong of ${results.size()}"
