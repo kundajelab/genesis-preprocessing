@@ -6,22 +6,24 @@
 # it is. The end comes from the alignment's span on the reference (CIGAR M, D, N, = and X), so soft
 # clips and indels do not move it, as they do with deepTools alignmentSieve 3.5.6's --shift. Each
 # cut is written as a 1-base alignment, as SCATAC_TRACKS writes its fragments' cuts, so deepTools
-# and samtools count it as one read. Unmapped reads and cuts that would fall off their contig are
-# skipped.
+# and samtools count it as one read. Unmapped reads, reads without a CIGAR and cuts that would fall
+# off their contig are skipped.
 set -euo pipefail
-awk -v OFS='\t' '
+awk -F '\t' -v OFS='\t' '
     /^@SQ\t/ {
         print
+        name = ""; len = 0
         for (i = 2; i <= NF; i++) {
             if ($i ~ /^SN:/) name = substr($i, 4)
-            if ($i ~ /^LN:/) length_of[name] = substr($i, 4) + 0
+            if ($i ~ /^LN:/) len = substr($i, 4) + 0
         }
+        if (name != "") length_of[name] = len
         next
     }
     /^@/ { next }
     {
         flag = $2 + 0
-        if (int(flag / 4) % 2) next
+        if (int(flag / 4) % 2 || $6 == "*") next
         if (int(flag / 16) % 2) {
             span = 0
             cigar = $6

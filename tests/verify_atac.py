@@ -366,9 +366,17 @@ def check_atac_cuts() -> None:
         expected.append((name, "chr1", expected_cut(reads[-1])))
     # Cuts off a contig's ends are skipped, as are unmapped reads.
     reads += [record("off-start", 16, "chr2", 0, "3M"), record("off-end", 0, "chr2", 97, "3M")]
+    # chr2's @SQ line lists LN before SN below; its cuts inside the contig stay.
+    reads.append(record("chr2", 0, "chr2", 10, "20M"))
+    expected.append(("chr2", "chr2", 14))
     unmapped = pysam.AlignedSegment(header)
     unmapped.query_name, unmapped.flag = "unmapped", 4 | 1 | 8
-    sam = str(header) + "".join(read.to_string() + "\n" for read in reads + [unmapped])
+    # A mapped read whose CIGAR is unavailable ("*") has no span to cut from.
+    no_cigar = record("no-cigar", 0, "chr1", 100, "*")
+    sam = str(header) + "".join(read.to_string() + "\n" for read in reads + [unmapped, no_cigar])
+    # @SQ fields in any order.
+    sam = sam.replace("@SQ\tSN:chr2\tLN:100", "@SQ\tLN:100\tSN:chr2")
+    assert "@SQ\tLN:100\tSN:chr2" in sam, sam
     assert run_atac_cuts(sam) == expected, run_atac_cuts(sam)
 
     # Random alignments against the pysam reference span.
