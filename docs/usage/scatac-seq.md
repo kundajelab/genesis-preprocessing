@@ -72,8 +72,9 @@ single-cell tools listed below:
    whatever its read-pair count.
 3. **Peaks.** MACS3 BEDPE on the pseudobulk's fragments, `-q 0.01 --keep-dup all`,
    with the summed nuclear contig lengths as the genome size.
-4. **Cut sites.** The first and last base of each fragment, the same Tn5 insertion
-   bases bulk ATAC counts after its +4/−5 shift; the bigWig holds raw per-base counts.
+4. **Cut sites.** Bases `s` and `e` of each fragment `[s, e)`, whose ends carry the 10x
+   +4/−5 offsets: +4/−4 overall, the same Tn5 insertion bases bulk ATAC counts; the
+   bigWig holds raw per-base counts.
 
 The library table, `qc/*.scatac_library_mqc.tsv`, counts source fragments, those of
 unlisted barcodes and of organelles, the listed cells and their kept fragments.

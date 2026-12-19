@@ -25,8 +25,8 @@ process SCATAC_TRACKS {
     tuple val(meta), path("${meta.id}.cuts.counts.bw"), emit: cuts
     tuple val(meta), path("${meta.id}.cuts.bam"), path("${meta.id}.cuts.bam.bai"), emit: bam
     script:
-    // Tn5 cut sites: the first and last base of each fragment, whose ends already carry the Tn5
-    // offsets. These are the bases bulk ATAC counts after its +4/-5 shift. Each cut is a 1-base
+    // Tn5 cut sites: bases s and e of each fragment [s, e), whose ends already carry the 10x +4/-5
+    // offsets, so +4/-4 overall, as ChromBPNet and bulk ATAC count them. Each cut is a 1-base
     // alignment, so deepTools and samtools count cuts exactly as they count bulk ATAC reads.
     """
     export MPLCONFIGDIR="\$PWD/.matplotlib"
@@ -35,7 +35,7 @@ process SCATAC_TRACKS {
         awk -v OFS='\\t' '{print "@SQ", "SN:" \$1, "LN:" \$2}' '${chrom_sizes}'
         awk -v OFS='\\t' '{
             print "c" NR "s", 0, \$1, \$2 + 1, 255, "1M", "*", 0, 0, "*", "*"
-            print "c" NR "e", 0, \$1, \$3, 255, "1M", "*", 0, 0, "*", "*"
+            print "c" NR "e", 0, \$1, \$3 + 1, 255, "1M", "*", 0, 0, "*", "*"
         }' '${fragments}'
     } | samtools sort -m 512M -o '${meta.id}.cuts.bam' -
     samtools index '${meta.id}.cuts.bam'
