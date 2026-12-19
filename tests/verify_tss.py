@@ -363,6 +363,108 @@ def check_failures(work: Path, sheet: Path) -> None:
     in_parallel([functools.partial(reject, *case) for case in cases])
 
 
+PRIMER = "AAGCAGTGGTATCAACGCAGAGTAC"
+# TSS_EXTRACT's expression: the primer with one mismatch allowed anywhere.
+PRIMERS = "(" + "|".join(PRIMER[:i] + "." + PRIMER[i + 1 :] for i in range(len(PRIMER))) + ")"
+# The gawk program TSS_EXTRACT ran before tss-extract, kept to check they agree read for read.
+GAWK_EXTRACT = r"""
+BEGIN { pattern = primers "[ACGTN]{" umi "}AT"; oligo_dt = primers "T{10}" }
+NR % 4 == 1 {name = $1}
+NR % 4 == 2 {sequence = $0}
+NR % 4 == 0 {
+    reads++
+    if (match(sequence, pattern)) {
+        start = RSTART + RLENGTH
+        code = substr(sequence, RSTART + RLENGTH - umi - 2, umi)
+        kept++
+        print name "_" code "\n" substr(sequence, start) "\n+\n" substr($0, start)
+    } else if (sequence ~ oligo_dt) {
+        oligo_dt_reads++
+    }
+}
+END {
+    printf "reads\t%d\ntss_reads\t%d\noligo_dt_reads\t%d\n", reads, kept, oligo_dt_reads > counts
+}
+"""
+
+
+def check_tss_extract(work: Path) -> None:
+    """workflows/bin/tss-extract keeps Smar2C2 reads (primer with at most one mismatch, UMI, AT)
+    cut after the AT with the UMI in the name, and counts oligo-dT reads; where gawk is
+    installed, it agrees byte for byte with the gawk program it replaced on random reads."""
+    work.mkdir()
+    umi = "ACGTACGTACGT"
+    mismatched = PRIMER[:5] + "T" + PRIMER[6:]
+    twice = "T" + PRIMER[1:5] + "T" + PRIMER[6:]
+    reads = [
+        ("@exact 1:N:0", "CC" + PRIMER + umi + "ATGGGTTTACCA"),
+        ("@mismatch", mismatched + umi + "ATGGACGT"),
+        ("@two_mismatches", twice + umi + "ATGGACGT"),
+        ("@oligo_dt", "GG" + PRIMER + "T" * 20),
+        ("@none", "ACGT" * 10),
+    ]
+    fastq = "".join(f"{name}\n{seq}\n+\n{'I' * (len(seq) - 3)}FFF\n" for name, seq in reads)
+    tool = ROOT / "workflows/bin/tss-extract"
+
+    def extract(text: str, folder: Path) -> tuple[str, str]:
+        folder.mkdir()
+        output = subprocess.run(
+            [str(tool), "12", PRIMERS, str(folder / "counts.tsv")],
+            input=text,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        return output, (folder / "counts.tsv").read_text()
+
+    output, counts = extract(fastq, work / "fixed")
+    assert output == (
+        f"@exact_{umi}\nGGGTTTACCA\n+\nIIIIIIIFFF\n@mismatch_{umi}\nGGACGT\n+\nIIIFFF\n"
+    ), output
+    assert counts == "reads\t5\ntss_reads\t2\noligo_dt_reads\t1\n", counts
+    gawk = shutil.which("gawk")
+    if gawk is None:
+        print("gawk not installed: tss-extract not compared with the gawk program", flush=True)
+        return
+    generator = random.Random(7)
+    records = []
+    for index in range(3000):
+        sequence = "".join(generator.choice("ACGTN") for _ in range(generator.randint(20, 120)))
+        if generator.random() < 0.6:
+            primer = list(PRIMER)
+            for _ in range(generator.choice([0, 0, 1, 1, 2])):
+                primer[generator.randrange(len(primer))] = generator.choice("ACGTN")
+            tail = "".join(generator.choice("ACGTN") for _ in range(12)) + "AT"
+            if generator.random() < 0.3:
+                tail = "T" * generator.randint(8, 14)
+            at = generator.randint(0, len(sequence))
+            sequence = sequence[:at] + "".join(primer) + tail + sequence[at:]
+        quality = "".join(generator.choice("#FI") for _ in sequence)
+        records.append(f"@read{index} x\n{sequence}\n+\n{quality}\n")
+    text = "".join(records)
+    output, counts = extract(text, work / "random")
+    old = subprocess.run(
+        [
+            gawk,
+            "-v",
+            "umi=12",
+            "-v",
+            f"primers={PRIMERS}",
+            "-v",
+            f"counts={work / 'gawk.tsv'}",
+            GAWK_EXTRACT,
+        ],
+        input=text,
+        capture_output=True,
+        text=True,
+        check=True,
+        env={**os.environ, "LC_ALL": "C"},
+    ).stdout
+    assert output == old, "tss-extract and the gawk program differ"
+    assert counts == (work / "gawk.tsv").read_text(), counts
+    assert int(counts.split("\t")[2].split("\n")[0]) > 500, counts
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -379,6 +481,7 @@ def main() -> None:
     )
     passed = False
     try:
+        check_tss_extract(work / "tss-extract")
         (work / "inputs").mkdir()
         with serve(work / "inputs", docker=args.docker) as base_url:
             sheet, expected = create_fixture(work, base_url, docker=args.docker)
