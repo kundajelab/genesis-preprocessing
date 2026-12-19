@@ -7,7 +7,7 @@ def checkedMates(meta, mates) {
     if (mates.size() != (meta.layout == 'PE' ? 2 : 1)) {
         error("${meta.id}: downloaded ${mates*.name}, expected its ${meta.layout} mates")
     }
-    return mates.sort { read -> read.name }
+    return mates.toSorted { read -> read.name }
 }
 
 // A sample's published record of a failed download (DOWNLOAD_URLS): its failure reason, and the

@@ -30,7 +30,7 @@ process BWA_MEM3_ALIGN {
     tuple val(meta), path("${meta.id}.spp.bam"), emit: spp
     tuple val(meta), path("${meta.id}.alignment.tsv"), emit: provenance
     script:
-    def files = reads instanceof List ? reads.sort { read -> read.name } : [reads]
+    def files = reads instanceof List ? reads.toSorted { read -> read.name } : [reads]
     def inputs = files.collect { read -> "'${read}'" }.join(' ')
     def options = "-K ${bwa_options.batch_size} -k ${bwa_options.seed_length} " +
         "-c ${bwa_options.max_seed_occurrences} -T ${bwa_options.score_threshold}"
