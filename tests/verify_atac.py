@@ -45,6 +45,7 @@ READ_LENGTH = 50
 PEAKS = [50000 + 40000 * index for index in range(10)]
 # Reads inside the first copy of this block also match its second copy, so they get MAPQ 0.
 REPEAT = (300000, 301000, 600000)
+ATAC_CUTS = ROOT / "workflows" / "bin" / "atac-cuts"
 
 
 def write_sheet(path: Path, rows: list[dict[str, str]]) -> None:
@@ -290,6 +291,7 @@ def check_results(work: Path, published: Path) -> None:
             if fields[0] == "chr1" and int(fields[1]) <= planted < int(fields[2])
         }
         assert len(found) >= 9, (sample, sorted(found))
+    check_cut_sites(work)
     for row in trace_rows(work):
         if not row["name"].startswith("ATAC_FILTER "):
             continue
@@ -304,6 +306,120 @@ def check_results(work: Path, published: Path) -> None:
                 names[read.query_name] += 1
         # Both mates of every pair, or neither: fixmate removed mates whose partner failed.
         assert names and set(names.values()) == {2}, Counter(names.values())
+
+
+def expected_cut(read: pysam.AlignedSegment) -> int:
+    """BED0 Tn5 cut of a read, +4/-4: forward start + 4, reverse end - 5 on the reference."""
+    end = read.reference_end
+    assert end is not None, read
+    return end - 5 if read.is_reverse else read.reference_start + 4
+
+
+def run_atac_cuts(sam: str) -> list[tuple[str, str, int]]:
+    """Run atac-cuts on SAM text; return each cut's (read name, contig, BED0 position)."""
+    output = subprocess.run(
+        [str(ATAC_CUTS)], input=sam, capture_output=True, text=True, check=True
+    ).stdout
+    cuts = []
+    for line in output.splitlines():
+        if line.startswith("@"):
+            assert line.startswith("@SQ\t"), line
+            continue
+        fields = line.split("\t")
+        assert fields[1] == "0" and fields[4] == "255" and fields[5] == "1M", fields
+        cuts.append((fields[0], fields[2], int(fields[3]) - 1))
+    return cuts
+
+
+def check_atac_cuts() -> None:
+    """atac-cuts gives +4/-4 cuts from each alignment's reference span, clips and indels too."""
+    header = pysam.AlignmentHeader.from_dict(
+        {"HD": {"VN": "1.6"}, "SQ": [{"SN": "chr1", "LN": 5000}, {"SN": "chr2", "LN": 100}]}
+    )
+
+    def record(name: str, flag: int, contig: str, start: int, cigar: str) -> pysam.AlignedSegment:
+        read = pysam.AlignedSegment(header)
+        read.query_name, read.flag, read.reference_name = name, flag, contig
+        read.reference_start, read.cigarstring, read.mapping_quality = start, cigar, 60
+        return read
+
+    # Reverse reads: deepTools alignmentSieve 3.5.6 moved the cuts of the clipped, deletion and
+    # insertion ones by +5, -3 and +3, using a position within the read for the end (#69).
+    reverse = [
+        ("plain", 300, "50M", 345),
+        ("clip", 1300, "5S45M", 1340),
+        ("deletion", 2300, "20M3D30M", 2348),
+        ("insertion", 3300, "20M3I27M", 3342),
+        ("clips", 4000, "3S40M7S", 4035),
+    ]
+    reads = [
+        record(name, 16 | 1 | 2 | 64, "chr1", start, cigar) for name, start, cigar, _ in reverse
+    ]
+    expected = [(name, "chr1", cut) for name, _, _, cut in reverse]
+    # Forward reads: the start is the first aligned base, whatever is clipped; either mate.
+    for name, flag, start, cigar in (
+        ("forward1", 1 | 2 | 32 | 64, 100, "5S45M"),
+        ("forward2", 1 | 2 | 32 | 128, 200, "45M5S"),
+        ("reverse2", 1 | 2 | 16 | 128, 500, "10M2N40M"),
+    ):
+        reads.append(record(name, flag, "chr1", start, cigar))
+        expected.append((name, "chr1", expected_cut(reads[-1])))
+    # Cuts off a contig's ends are skipped, as are unmapped reads.
+    reads += [record("off-start", 16, "chr2", 0, "3M"), record("off-end", 0, "chr2", 97, "3M")]
+    # chr2's @SQ line lists LN before SN below; its cuts inside the contig stay.
+    reads.append(record("chr2", 0, "chr2", 10, "20M"))
+    expected.append(("chr2", "chr2", 14))
+    unmapped = pysam.AlignedSegment(header)
+    unmapped.query_name, unmapped.flag = "unmapped", 4 | 1 | 8
+    # A mapped read whose CIGAR is unavailable ("*") has no span to cut from.
+    no_cigar = record("no-cigar", 0, "chr1", 100, "*")
+    sam = str(header) + "".join(read.to_string() + "\n" for read in reads + [unmapped, no_cigar])
+    # @SQ fields in any order.
+    sam = sam.replace("@SQ\tSN:chr2\tLN:100", "@SQ\tLN:100\tSN:chr2")
+    assert "@SQ\tLN:100\tSN:chr2" in sam, sam
+    assert run_atac_cuts(sam) == expected, run_atac_cuts(sam)
+
+    # Random alignments against the pysam reference span.
+    generator = random.Random(469)
+    reads, expected = [], []
+    for index in range(3000):
+        parts = []
+        if generator.random() < 0.3:
+            parts.append(f"{generator.randint(1, 20)}S")
+        parts.append(f"{generator.randint(1, 30)}M")
+        for _ in range(generator.randint(0, 3)):
+            parts.append(f"{generator.randint(1, 5)}{generator.choice('IDN')}")
+            parts.append(f"{generator.randint(1, 30)}{generator.choice('M=X')}")
+        if generator.random() < 0.3:
+            parts.append(f"{generator.randint(1, 20)}S")
+        flag = generator.choice([0, 16]) | generator.choice([1 | 2 | 64, 1 | 2 | 128])
+        read = record(f"r{index}", flag, "chr1", generator.randint(10, 4800), "".join(parts))
+        reads.append(read)
+        cut = expected_cut(read)
+        if 0 <= cut < 5000:
+            expected.append((read.query_name, "chr1", cut))
+    sam = str(header) + "".join(read.to_string() + "\n" for read in reads)
+    assert run_atac_cuts(sam) == expected
+
+
+def check_cut_sites(work: Path) -> None:
+    """Each usable read of the real-tool run gives one cut, where expected_cut puts it."""
+    tasks = [row for row in trace_rows(work) if row["name"].startswith("ATAC_TRACKS ")]
+    assert len(tasks) == 3, tasks
+    for row in tasks:
+        folder = task_folder(work, row)
+        (usable,) = folder.glob("*.usable.bam")
+        expected: Counter[tuple[str, int]] = Counter()
+        with pysam.AlignmentFile(str(usable)) as stream:
+            lengths = dict(zip(stream.references, stream.lengths, strict=True))
+            for read in stream:
+                cut = expected_cut(read)
+                if 0 <= cut < lengths[read.reference_name]:
+                    expected[(read.reference_name, cut)] += 1
+        (bam,) = folder.glob("*.cuts.bam")
+        with pysam.AlignmentFile(str(bam)) as stream:
+            cuts = Counter((read.reference_name, read.reference_start) for read in stream)
+        assert expected and cuts == expected, row["name"]
 
 
 def check_resume(work: Path, sheet: Path | str, *, docker: bool) -> None:
@@ -365,6 +481,7 @@ def main() -> None:
     passed = False
     try:
         (work / "inputs").mkdir()
+        check_atac_cuts()
         with serve(work / "inputs", docker=docker) as base_url:
             sheet = create_fixture(work, base_url, docker=docker)
             # The main run and its resumes read the sheet from a URL, as runs from the curation

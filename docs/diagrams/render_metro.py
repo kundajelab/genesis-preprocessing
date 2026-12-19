@@ -135,7 +135,7 @@ ATAC_NODES = [
     ("GET_REFERENCES",140,690,"Reference FASTA","Hash-checked reuse","reference"),
     ("BWA_MEM3_INDEX",370,690,"bwa-mem3 index","Verified products","reference"),
     ("genes",600,690,"Gene starts","Optional BED6","reference"),
-    ("ATAC_TRACKS",1060,690,"Tn5 cut sites","+4 / −5 shifted bigWig","tracks"),
+    ("ATAC_TRACKS",1060,690,"Tn5 cut sites","+4 / −4 cut-site bigWig","tracks"),
 ]
 ATAC_EDGES = [
     edge("reads",[(140,330),(1060,330)],"Libraries download, trim, align and filter"),
@@ -286,7 +286,7 @@ def main() -> None:
         ("_atac", "GENESIS / BULK ATAC", "Paired-end libraries · ENCODE-style filtering · separate biological replicates",
          ATAC_NODES, ATAC_EDGES,
          ["Adapters are trimmed first. Usable pairs need both mates at MAPQ ≥ 30 on nuclear contigs; duplicates are removed.",
-          "BAMPE peaks use unshifted fragments. Cut sites use +4 / −5 shifts; the TSS profile uses strand-aware windows.",
+          "BAMPE peaks use unshifted fragments. Cut sites are read ends shifted +4 / −4; the TSS profile uses strand-aware windows.",
           "QC is diagnostic, with no plant thresholds. Libraries and biological replicates are never pooled."],
          ["workflows/atac-seq.nf"]),
         ("_rna", "GENESIS / BULK RNA-seq", "SE / PE libraries · STAR with plant intron limits · unique-read gene counts",
