@@ -316,6 +316,23 @@ def check_workflow_configs() -> None:
         assert len(copies) == 1, key
 
 
+def check_sorted_copies() -> None:
+    """Sort copies of lists, never a list in place.
+
+    Groovy's List.sort sorts its receiver. A task's output list is shared with the thread that
+    finalizes the task (publishing and caching its outputs), so sorting it downstream, as
+    checkedMates did with DOWNLOAD_SRA's FASTQs, aborted runs with "Unexpected error while
+    finalizing task ... cause: null" (a ConcurrentModificationException). toSorted, or
+    sort(false), sorts a copy.
+    """
+    sources = [*(ROOT / "workflows").glob("*.nf"), *(ROOT / "modules").rglob("*.nf")]
+    assert sources
+    for path in sources:
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            if re.search(r"\.sort\s*(\{|\((?!false))", line):
+                raise AssertionError(f"{path}:{number}: sort a copy (toSorted): {line.strip()}")
+
+
 def check_retry_policy(work: Path) -> None:
     """modules/common/retry.nf retries an attempt only when it ran out of memory or of time.
 
@@ -395,6 +412,7 @@ def main() -> None:
         assert "    conda " not in source, path
         assert source.count("    container \"${dotenv('") == 1, path
     check_workflow_configs()
+    check_sorted_copies()
     interpreters = list(dict.fromkeys(["/bin/bash", shutil.which("bash") or "/bin/bash"]))
     with tempfile.TemporaryDirectory(prefix="genesis-style-") as temporary:
         work = Path(temporary)

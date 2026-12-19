@@ -143,7 +143,7 @@ workflow {
         .mix(ATAC_FILTER.out.reports.map { _meta, report -> report })
         .mix(ATAC_QC.out.summary.map { _meta, summary -> summary })
         .mix(ATAC_QC.out.tss.map { _meta, files -> files })
-        .flatten().collect().map { paths -> paths.sort { path -> path.name } }
+        .flatten().collect().map { paths -> paths.toSorted { path -> path.name } }
     // Record what produced this run beside its outputs, as workflows/dap-seq.nf does.
     def git = { List args ->
         try {

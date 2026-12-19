@@ -147,7 +147,7 @@ workflow {
         .mix(RNA_ALIGN.out.log.map { _meta, log -> log })
         .mix(RNA_COUNTS.out.summary.map { _meta, summary -> summary })
         .mix(RNA_QC.out.summary.map { _meta, summary -> summary })
-        .flatten().collect().map { paths -> paths.sort { it -> it.name } }
+        .flatten().collect().map { paths -> paths.toSorted { it -> it.name } }
     // Record what produced this run beside its outputs, as workflows/dap-seq.nf does.
     def git = { List args ->
         try {

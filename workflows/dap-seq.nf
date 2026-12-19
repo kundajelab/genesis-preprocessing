@@ -155,12 +155,12 @@ workflow {
     multiqcFiles = FASTQC.out.reports.map { _meta, _mate, _html, zip -> zip }
         .mix(QC.out.reports.map { _meta, reports -> reports })
         .mix(METADATA.out.metadata.map { _meta, path -> path })
-        .flatten().collect().map { paths -> paths.sort { path -> path.name } }
+        .flatten().collect().map { paths -> paths.toSorted { path -> path.name } }
     // Only the samples downloaded: a skipped one has no reports.
     multiqcSamples = downloaded.map { _id, meta, _reads ->
         [id: meta.id, species: meta.species, ref_id: meta.ref_id,
          reference_fasta: meta.reference_fasta, layout: meta.layout, control: meta.control]
-    }.collect().map { rows -> rows.sort { row -> row.id } }
+    }.collect().map { rows -> rows.toSorted { row -> row.id } }
     // Record what produced this run beside its outputs: the container image pins, and the
     // checkout's branch, commit and uncommitted changes. Local runs can have a null commitId.
     def git = { List args ->
