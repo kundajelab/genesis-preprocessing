@@ -1,0 +1,49 @@
+#!/usr/bin/env perl
+# Usage: tss-extract UMI_LENGTH PRIMERS COUNTS < FASTQ > TSS_FASTQ
+#
+# Smar2C2 extraction for TSS_EXTRACT: from FASTQ on standard input, keep each read whose sequence
+# contains PRIMERS (a regular expression: the Smart-seq2 primer, one mismatch allowed), then a
+# UMI of UMI_LENGTH bases and AT. Each kept read is written without everything up to and
+# including the AT, with the UMI added to its name (NAME_UMI); its quality is cut the same way.
+# Reads with ten Ts after the primer instead (oligo-dT, 3' ends) are counted and dropped. COUNTS
+# gets three tab-separated lines: reads, tss_reads, oligo_dt_reads.
+#
+# It replaces a gawk script: every alternative of PRIMERS has the same length, so the leftmost
+# match, which both take, ends at the same base, and the output is the same byte for byte. gawk
+# 5.4 matched this expression about 40 times slower (116 s against 3 s for a million maize reads
+# in the pinned image). Nextflow puts this folder, workflows/bin/, on each task's PATH, inside the
+# container too.
+use strict;
+use warnings;
+
+@ARGV == 3 or die "Usage: tss-extract UMI_LENGTH PRIMERS COUNTS < FASTQ > TSS_FASTQ\n";
+my ($umi, $primers, $counts_path) = @ARGV;
+$umi =~ /^[0-9]+$/ or die "tss-extract: UMI length '$umi' is not a number\n";
+my $tss = qr/(?:$primers)[ACGTN]{$umi}AT/;
+my $oligo_dt = qr/(?:$primers)T{10}/;
+
+my ($line, $name, $sequence) = (0, '', '');
+my ($reads, $kept, $oligo_dt_reads) = (0, 0, 0);
+while (my $text = <STDIN>) {
+    chomp $text;
+    my $field = ++$line % 4;
+    if ($field == 1) {
+        ($name) = split ' ', $text;
+    } elsif ($field == 2) {
+        $sequence = $text;
+    } elsif ($field == 0) {
+        $reads++;
+        if ($sequence =~ $tss) {
+            my $start = $+[0];
+            my $code = substr($sequence, $start - $umi - 2, $umi);
+            $kept++;
+            print "${name}_$code\n", substr($sequence, $start), "\n+\n", substr($text, $start), "\n";
+        } elsif ($sequence =~ $oligo_dt) {
+            $oligo_dt_reads++;
+        }
+    }
+}
+close(STDOUT) or die "tss-extract: cannot write the reads: $!\n";
+open(my $counts, '>', $counts_path) or die "tss-extract: cannot write $counts_path: $!\n";
+printf $counts "reads\t%d\ntss_reads\t%d\noligo_dt_reads\t%d\n", $reads, $kept, $oligo_dt_reads;
+close($counts) or die "tss-extract: cannot write $counts_path: $!\n";

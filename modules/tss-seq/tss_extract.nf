@@ -33,27 +33,10 @@ process TSS_EXTRACT {
         primer.substring(0, i) + '.' + primer.substring(i + 1)
     }.join('|') + ')'
     """
-    for read in ${reads.collect { read -> "'${read}'" }.join(' ')}; do gzip -dc "\$read"; done | gawk -v umi=${umi} '
-        BEGIN {
-            pattern = "${primers}[ACGTN]{" umi "}AT"
-            oligo_dt = "${primers}T{10}"
-        }
-        NR % 4 == 1 {name = \$1}
-        NR % 4 == 2 {sequence = \$0}
-        NR % 4 == 0 {
-            reads++
-            if (match(sequence, pattern)) {
-                start = RSTART + RLENGTH
-                code = substr(sequence, RSTART + RLENGTH - umi - 2, umi)
-                kept++
-                print name "_" code "\\n" substr(sequence, start) "\\n+\\n" substr(\$0, start)
-            } else if (sequence ~ oligo_dt) {
-                oligo_dt_reads++
-            }
-        }
-        END {
-            printf "reads\\t%d\\ntss_reads\\t%d\\noligo_dt_reads\\t%d\\n", reads, kept, oligo_dt_reads > "counts.tsv"
-        }' | gzip -c > '${meta.id}.tss_reads.fastq.gz'
+    # tss-extract is this repository's workflows/bin/ Perl script, as fast as the image's gawk 5.4
+    # was slow on this expression.
+    for read in ${reads.collect { read -> "'${read}'" }.join(' ')}; do gzip -dc "\$read"; done |
+        tss-extract ${umi} '${primers}' counts.tsv | gzip -c > '${meta.id}.tss_reads.fastq.gz'
     mv counts.tsv '${meta.id}.tso.log'
     test "\$(awk '\$1 == "tss_reads" {print \$2}' '${meta.id}.tso.log')" -gt 0 || {
         printf 'No read has the Smar2C2 primer, UMI and AT\\n' >&2
