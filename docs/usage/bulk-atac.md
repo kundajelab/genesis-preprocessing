@@ -66,10 +66,12 @@ below:
    tabix-indexed.
 5. **Peaks.** MACS3 BAMPE on the usable fragments, `-q 0.01 --keep-dup all`, with
    the summed nuclear contig lengths as the genome size.
-6. **Cut sites.** deepTools `alignmentSieve --shift 4 -4 4 -4` shifts reads +4/−4, as
-   ChromBPNet does ([Pampari et al.](https://www.biorxiv.org/content/10.1101/2024.12.25.630221v4.full));
-   the bigWig holds raw per-base counts of the shifted 5′ ends, that is BED0
-   `start + 4` and `end − 5` of each fragment.
+6. **Cut sites.** Each usable read's 5′ end is shifted +4/−4, as ChromBPNet does
+   ([Pampari et al.](https://www.biorxiv.org/content/10.1101/2024.12.25.630221v4.full)):
+   BED0 `start + 4` of a forward read and `end − 5` of a reverse one, whichever mate it
+   is, with the end taken from the alignment's span on the reference, so soft clips and
+   indels do not move it (`workflows/bin/atac-cuts`). The bigWig holds raw per-base cut
+   counts.
 
 The `qc/*.atac_qc_mqc.tsv` table, also shown in MultiQC, reports per library:
 

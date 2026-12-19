@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1480 870" role="img" aria-labelledby="title description">
 <title id="title">GENESIS / BULK ATAC</title>
-<desc id="description">Paired-end libraries · ENCODE-style filtering · separate biological replicates. Adapters are trimmed first. Usable pairs need both mates at MAPQ ≥ 30 on nuclear contigs; duplicates are removed. BAMPE peaks use unshifted fragments. Cut sites use +4 / −5 shifts; the TSS profile uses strand-aware windows. QC is diagnostic, with no plant thresholds. Libraries and biological replicates are never pooled.</desc>
+<desc id="description">Paired-end libraries · ENCODE-style filtering · separate biological replicates. Adapters are trimmed first. Usable pairs need both mates at MAPQ ≥ 30 on nuclear contigs; duplicates are removed. BAMPE peaks use unshifted fragments. Cut sites are read ends shifted +4 / −4; the TSS profile uses strand-aware windows. QC is diagnostic, with no plant thresholds. Libraries and biological replicates are never pooled.</desc>
 <style>
     svg{--bg:#fbfcfe;--text:#172c3d;--muted:#536779;--panel:#e2e8ef;background:var(--bg);font-family:Arial,Helvetica,sans-serif}
     .title{font-size:32px;font-weight:700;letter-spacing:1px;fill:var(--text)}
@@ -98,12 +98,12 @@
 <circle class="station" cx="600" cy="690" r="9" stroke="#4169b1"/>
 <text class="label" text-anchor="middle" x="600" y="650">Gene starts</text>
 <text class="detail" text-anchor="middle" x="600" y="673">Optional BED6</text></g>
-<g id="ATAC_TRACKS"><title>Tn5 cut sites: +4 / −5 shifted bigWig</title>
+<g id="ATAC_TRACKS"><title>Tn5 cut sites: +4 / −4 cut-site bigWig</title>
 <circle class="station" cx="1060" cy="690" r="9" stroke="#438362"/>
 <text class="label" text-anchor="middle" x="1060" y="650">Tn5 cut sites</text>
-<text class="detail" text-anchor="middle" x="1060" y="673">+4 / −5 shifted bigWig</text></g>
+<text class="detail" text-anchor="middle" x="1060" y="673">+4 / −4 cut-site bigWig</text></g>
 <path d="M48 762 H1432" stroke="var(--panel)" stroke-width="2"/>
 <text class="note" x="48" y="798">Adapters are trimmed first. Usable pairs need both mates at MAPQ ≥ 30 on nuclear contigs; duplicates are removed.</text>
-<text class="note" x="48" y="823">BAMPE peaks use unshifted fragments. Cut sites use +4 / −5 shifts; the TSS profile uses strand-aware windows.</text>
+<text class="note" x="48" y="823">BAMPE peaks use unshifted fragments. Cut sites are read ends shifted +4 / −4; the TSS profile uses strand-aware windows.</text>
 <text class="note" x="48" y="848">QC is diagnostic, with no plant thresholds. Libraries and biological replicates are never pooled.</text>
 <metadata>Genesis diagram schema 2; workflows/atac-seq.nf SHA256 1c4d8df35703ac35725b7a9ce0951b8aac409814718fd11402d922993c7fd4c0; schematic animation.</metadata></svg>

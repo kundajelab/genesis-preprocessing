@@ -26,18 +26,20 @@ process ATAC_TRACKS {
     output:
     tuple val(meta), path("${meta.id}.cuts.counts.bw"), emit: cuts
     script:
-    // Tn5 cut sites: each read's 5' base shifted +4/-4, as ChromBPNet does (Pampari et al.,
-    // bioRxiv 2024.12.25.630221), i.e. BED0 start + 4 on the forward strand and end - 5 on the
-    // reverse, whichever mate is first. Not --ATACshift, which is +4/-5. Raw counts per base.
+    // Tn5 cut sites shifted +4/-4, as ChromBPNet counts them (Pampari et al., bioRxiv
+    // 2024.12.25.630221): BED0 start + 4 of a forward read, end - 5 of a reverse one, the end
+    // taken from its span on the reference (workflows/bin/atac-cuts). Each cut is a 1-base
+    // alignment, as SCATAC_TRACKS writes them, so bulk and single-cell tracks count the same way.
+    // Raw counts per base.
     """
     export MPLCONFIGDIR="\$PWD/.matplotlib"
     # bamCoverage's temporary files go in the task's folder, not a /tmp that may be held in memory.
     export TMPDIR="\$PWD/tmp"
     mkdir -p "\$MPLCONFIGDIR" "\$TMPDIR"
-    alignmentSieve -b '${bam}' -o shifted.unsorted.bam --shift 4 -4 4 -4 -p ${task.cpus}
-    samtools sort -@ ${task.cpus} -m 512M -o shifted.bam shifted.unsorted.bam
-    samtools index -@ ${task.cpus} shifted.bam
-    bamCoverage -b shifted.bam -o '${meta.id}.cuts.counts.bw' --binSize 1 --Offset 1 \\
+    samtools view -h '${bam}' | atac-cuts \\
+        | samtools sort -@ ${task.cpus} -m 512M -o '${meta.id}.cuts.bam' -
+    samtools index -@ ${task.cpus} '${meta.id}.cuts.bam'
+    bamCoverage -b '${meta.id}.cuts.bam' -o '${meta.id}.cuts.counts.bw' --binSize 1 \\
         --normalizeUsing None -p ${task.cpus}
     """
     stub:
