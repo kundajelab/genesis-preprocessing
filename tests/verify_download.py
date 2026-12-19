@@ -173,8 +173,10 @@ def add_sra_run(
     md5: str = "",
     crash: bool = False,
     aligned: bool = False,
+    locator: bool = True,
 ) -> None:
-    """Serve a stand-in .sra file for run, and the locator's answer for it, with md5 if given."""
+    """Serve a stand-in .sra file for run, and, unless locator is false, the locator's answer for
+    it, with md5 if given."""
     contents = json.dumps({"run": run, "mates": mates, "crash": crash, "aligned": aligned}).encode()
     link = f"{base}/sra/{run}/{run}"
     publish(root, base, link, contents)
@@ -198,7 +200,8 @@ def add_sra_run(
             }
         ],
     }
-    publish(root, base, f"{base}/sdl/{run}", json.dumps(located).encode())
+    if locator:
+        publish(root, base, f"{base}/sdl/{run}", json.dumps(located).encode())
 
 
 def run_harness(
@@ -266,6 +269,8 @@ def run_harness(
         ),
         "NXF_OFFLINE": "true",
         "NXF_DISABLE_CHECK_LATEST": "true",
+        # sra-fetch's fallback when the locator fails: the stand-in bucket, as add_sra_run serves.
+        "SRA_DIRECT_URL": f"{base}/sra/",
     }
     print(f"Running DOWNLOAD harness in {folder}", flush=True)
     result = run_logged(
@@ -356,7 +361,9 @@ def check_downloads(work: Path, tools: Path, root: Path, base: str) -> None:
     # Converted from SRA. Their ENA FASTQs are not served: using them would fail. A run with a
     # spot missing a mate keeps only its complete spots, as ENA's RUN_1 and RUN_2 do; a run that
     # stores aligned reads is converted by fasterq-dump, here with spot 2 missing its first read.
+    # locator_down_sra: its locator fails, so it is fetched from the bucket (no NCBI MD5).
     converted = {
+        "locator_down_sra": ("SRR0000011", "PE", None, False),
         "pe_sra": ("SRR0000001", "PE", None, False),
         "se_sra": ("SRR0000002", "SE", None, False),
         "singleton_sra": ("SRR0000010", "PE", (1, 2), False),
@@ -368,12 +375,15 @@ def check_downloads(work: Path, tools: Path, root: Path, base: str) -> None:
         if missing is not None:
             mate, spot = missing
             mates[mate][spot][1:] = ["", ""]
-        add_sra_run(root, base, run, mates, aligned=aligned)
+        add_sra_run(
+            root, base, run, mates, aligned=aligned, locator=sample_id != "locator_down_sra"
+        )
         expected[sample_id] = complete_fastqs(run, mates)
         lines[sample_id] = 8 if missing else 12
         samples.append(sample(sample_id, layout, ena_urls(base, run, layout)))
     # Fetched from their URLs, each with the reason recorded: a corrupt .sra, a run the locator
-    # does not know, a run of the other layout, and a locator that fails (HTTP 404).
+    # does not know, a run of the other layout, and a locator that fails (HTTP 404) for a run the
+    # bucket does not have either.
     fallbacks = {
         "bad_md5": ("SRR0000003", "PE", "the .sra file's MD5 differs from NCBI's"),
         "unknown": ("SRR0000004", "SE", "NCBI's locator lists no .sra file"),
@@ -436,6 +446,8 @@ def check_downloads(work: Path, tools: Path, root: Path, base: str) -> None:
     assert (
         "MD5 differs from NCBI's" in (task["DOWNLOAD_SRA", "bad_md5"] / ".command.err").read_text()
     )
+    bucket = f"SRR0000011: NCBI's locator failed; fetching {base}/sra/SRR0000011/SRR0000011"
+    assert bucket in (task["DOWNLOAD_SRA", "locator_down_sra"] / ".command.err").read_text()
     assert (
         "SRR0000005: reads per spot are not this PE sample's 2"
         in (task["DOWNLOAD_SRA", "wrong_layout"] / ".command.err").read_text()
