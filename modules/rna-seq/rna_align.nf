@@ -26,7 +26,7 @@ process RNA_ALIGN {
     tuple val(meta), path("${meta.id}.star.Log.final.out"), emit: log
     tuple val(meta), path("${meta.id}.star.SJ.out.tab"), emit: junctions
     script:
-    def files = [reads].flatten().sort { read -> read.name }
+    def files = [reads].flatten().toSorted { read -> read.name }
     // Per sorting thread, leaving a quarter of the task's memory for samtools itself.
     def sortMemory = Math.max(256L, (task.memory.toMega() * 3 / 4 / task.cpus) as long)
     // No intron longer than the longest annotated intron (see RNA_ANNOTATION). The gap between

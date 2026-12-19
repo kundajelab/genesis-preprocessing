@@ -23,7 +23,7 @@ process ATAC_ALIGN {
     tuple val(meta), path("${meta.id}.marked.bam"), path("${meta.id}.marked.bam.bai"), emit: bam
     tuple val(meta), path("${meta.id}.marked.*.txt"), emit: reports
     script:
-    def files = reads.sort { read -> read.name }
+    def files = reads.toSorted { read -> read.name }
     def options = "-K ${bwa_options.batch_size} -k ${bwa_options.seed_length} " +
         "-c ${bwa_options.max_seed_occurrences} -T ${bwa_options.score_threshold}"
     // bwa-mem3 writes mates together, as fixmate needs. Duplicates are marked here and removed with

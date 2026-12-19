@@ -185,7 +185,7 @@ workflow {
     SCATAC_PSEUDOBULKS(SCATAC_CELLS.out.cells, sizes_ch, referencesDir)
     // Collect channels, not publishDir contents: wait for every library's reports.
     multiqcFiles = SCATAC_PSEUDOBULKS.out.multiqc
-        .flatten().collect().map { paths -> paths.sort { path -> path.name } }
+        .flatten().collect().map { paths -> paths.toSorted { path -> path.name } }
     // Record what produced this run beside its outputs, as workflows/dap-seq.nf does.
     def git = { List args ->
         try {
