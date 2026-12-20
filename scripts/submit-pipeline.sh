@@ -13,6 +13,8 @@ serial=""
 node=false
 resources_given=false
 resubmit=1
+simultaneous=10
+simultaneous_given=false
 
 function usage {
     cat << EOF
@@ -26,8 +28,9 @@ of on the login node; it then submits each task as its own job. Returns once the
 * The walltime caps the whole run. A resubmitted run resumes where the last one stopped.
 * A run that succeeds is summarized in resources_TIMESTAMP.tsv beside its trace files, and its
   work folder deleted (run-pipeline.sh --no-clean-work keeps it).
-* run-pipeline.sh runs a sheet of more than 1000 samples in chunks, one after another, so that
-  scratch holds one chunk's work at a time (its --chunk-size sets another size; 0, none).
+* run-pipeline.sh runs a sheet of more than 250 samples in chunks, one after another, so that
+  scratch holds one chunk's work at a time (its --chunk-size sets another size; 0, none). With
+  -N, up to --simultaneous-chunks chunks run at once, each on a node of its own.
 
 ARGS:
     -h|--help: Show this message and exit.
@@ -57,7 +60,16 @@ ARGS:
     --resubmit: When the job reaches its walltime with the run unfinished, submit it again, up
         to this many times, to resume the run once the job ends: for runs longer than a job may
         last. A preempted job always submits itself again, however many times it is preempted.
-        A run that fails, or a job cancelled, is not resubmitted. Default: $resubmit
+        A run that fails, or a job cancelled, is not resubmitted. A worker job (see
+        --simultaneous-chunks) that finished a chunk always submits itself again at its
+        walltime. Default: $resubmit
+    --simultaneous-chunks: With -N, a sheet split into chunks (run-pipeline.sh --chunk-size) runs
+        as up to this many worker jobs, each on a node of its own, that claim the chunks one at
+        a time (run-pipeline.sh --worker): worker K is job NAME-wKK (Slurm comment too). The
+        sheet is split here, before submitting. Submitting the run again resubmits the workers
+        with no job queued or running, and retries the chunks that failed. With -S, worker K
+        of each run is in the group's queue for worker K. 1 runs the chunks one after another
+        in one job. Default: $simultaneous
 EOF
 }
 
@@ -105,6 +117,11 @@ while (($# >= 1)); do
             resubmit=$2
             shift 2
             ;;
+        --simultaneous-chunks)
+            simultaneous=$2
+            simultaneous_given=true
+            shift 2
+            ;;
         --)
             shift 1
             break
@@ -126,8 +143,19 @@ if [[ ! $resubmit =~ ^[0-9]+$ ]]; then
     printf 'The number of resubmissions must be a whole number, not: %s\n' "$resubmit" >&2
     exit 2
 fi
+resubmit=$((10#$resubmit))
 if $node && $resources_given; then
     printf 'A whole-node job (-N) has all of the node: drop -C and -M.\n' >&2
+    exit 2
+fi
+if [[ ! $simultaneous =~ ^[0-9]*[1-9][0-9]*$ ]]; then
+    printf 'The number of simultaneous chunks must be a number from 1, not: %s\n' \
+        "$simultaneous" >&2
+    exit 2
+fi
+simultaneous=$((10#$simultaneous))
+if $simultaneous_given && ! $node; then
+    printf 'Chunks run at once only on whole nodes: --simultaneous-chunks needs -N.\n' >&2
     exit 2
 fi
 
@@ -145,7 +173,7 @@ while ((i < ${#arguments[@]})); do
             i=$((i + 2))
             ;;
         -w | --workspace | -R | --references | -P | --persist-dir | -n | --run-name | --workflow | \
-            --chunk-size)
+            --chunk-size | --worker | --worker-label | --scratch-limit)
             i=$((i + 2))
             ;;
         --)
@@ -236,53 +264,66 @@ elif [[ $memory =~ ^([0-9]+)[Mm]?$ ]]; then
     heap="-Xmx$((BASH_REMATCH[1] * 3 / 4))m"
 fi
 
-# A serial group shares one Slurm name, so that singleton runs its jobs one at a time; the log
-# keeps the run's own name. In Slurm's file name patterns a literal % is %%.
-slurm_options=("--job-name=$job_name")
-if [[ -n $serial ]]; then
-    slurm_options=(
-        "--job-name=genesis-serial-$serial"
-        "--dependency=singleton"
-        "--comment=$job_name"
-    )
-fi
 # A whole node, or a few CPUs for a manager that mostly waits on Slurm. Slurm warns the job
 # before its walltime, so that Nextflow can stop its tasks; on a node, with time to stop many
 # and to resubmit the job.
 warning=120
+resource_options=()
 if $node; then
-    slurm_options+=(--nodes=1 --exclusive)
+    resource_options=(--nodes=1 --exclusive)
     if [[ ,$profile, != *,nersc,* ]]; then
         # All the node's memory, which Perlmutter's whole-node QOSes give anyway.
-        slurm_options+=(--mem=0)
+        resource_options+=(--mem=0)
     fi
     warning=300
 else
-    slurm_options+=("--cpus-per-task=$cpus" "--mem=$memory")
+    resource_options=("--cpus-per-task=$cpus" "--mem=$memory")
 fi
-# A requeued job would run its script again under the same job ID, at most MaxBatchRequeue times
-# (5 on Perlmutter); instead, a job stopped by its walltime or preempted submits a new job, which
-# resumes the run.
-sbatch_options=(
-    "${slurm_options[@]}"
-    "--output=$log_dir/${job_name//%/%%}-%j.out"
-    "--time=$time_limit"
-    "--chdir=$PWD"
-    --no-requeue
-    "--signal=B:TERM@$warning"
-    "${site_options[@]}"
-)
 
-command_line=$(printf '%q ' "$script_dir/run-pipeline.sh" "$@")
-script=$(
+# The sbatch options of a job named NAME (its log's name too), with Slurm comment COMMENT, if
+# any; in a serial group, named SERIAL_NAME instead, which the group's jobs share so that
+# singleton runs them one at a time, and commented with NAME. In Slurm's file name patterns a
+# literal % is %%. A requeued job would run its script again under the same job ID, at most
+# MaxBatchRequeue times (5 on Perlmutter); instead, a job stopped by its walltime or preempted
+# submits a new job, which resumes the run.
+function set_sbatch_options {
+    local name=$1 comment=$2 serial_name=$3
+    local slurm_options=("--job-name=$name")
+    if [[ -n $serial ]]; then
+        slurm_options=("--job-name=$serial_name" "--dependency=singleton" "--comment=$name")
+    elif [[ -n $comment ]]; then
+        slurm_options+=("--comment=$comment")
+    fi
+    sbatch_options=(
+        "${slurm_options[@]}"
+        "${resource_options[@]}"
+        "--output=$log_dir/${name//%/%%}-%j.out"
+        "--time=$time_limit"
+        "--chdir=$PWD"
+        --no-requeue
+        "--signal=B:TERM@$warning"
+        "${site_options[@]}"
+    )
+}
+
+# The job's script, running command_line, submitted with sbatch_options; worker_job says whether
+# command_line is a chunk worker (run-pipeline.sh --worker).
+function job_script {
     cat << EOF
 #!/usr/bin/env bash
 set -euo pipefail
 echo "Nextflow manager: job \${SLURM_JOB_ID:-?} on \$(hostname)"
 job_id=\${SLURM_JOB_ID:-}
 # Jobs this run may still submit to resume itself when it reaches the walltime unfinished; each
-# passes on one fewer.
+# passes on one fewer, except after a worker's job that finished a chunk. Scratch-full exits
+# (status 75) have their own cap so a stuck quota cannot burn whole nodes indefinitely.
 resubmits=\${GENESIS_RESUBMITS:-$resubmit}
+scratch_resubmits=\${GENESIS_SCRATCH_RESUBMITS:-3}
+worker_job=$worker_job
+export GENESIS_SIMULTANEOUS_CHUNKS=$simultaneous_env
+# A worker (run-pipeline.sh --worker) lists here the chunks it finished in this job.
+progress=\$(mktemp "\${TMPDIR:-/tmp}/genesis-progress.XXXXXX")
+export GENESIS_PROGRESS_FILE=\$progress
 # Task jobs that Nextflow submits from here would inherit this job's SLURM_* settings (CPUs,
 # memory, partition). Keep only SLURM_CONF, which the Slurm commands need.
 unset \$(compgen -v SLURM_ | grep -vx SLURM_CONF) || true
@@ -303,7 +344,7 @@ function submit_again {
     if ! [[ " \${options[*]} " == *" --dependency=singleton "* ]]; then
         options+=("--dependency=afterany:\$job_id")
     fi
-    next=\$(GENESIS_RESUBMITS=\$1 sbatch --parsable "\${options[@]}" "\$0")
+    next=\$(GENESIS_RESUBMITS=\$1 GENESIS_SCRATCH_RESUBMITS=\${2:-\$scratch_resubmits} sbatch --parsable "\${options[@]}" "\$0")
 }
 # Slurm sets a job's preemption time when it selects the job to be preempted, then ends the job
 # after the QOS's grace time (1 minute on Perlmutter) and KillWait (30 s more).
@@ -349,25 +390,148 @@ if ((status == 0)) && [[ -n \$next ]]; then
 fi
 # Stopped at the walltime, rather than cancelled, preempted or failed, when the time left
 # (M:SS or H:MM:SS) is about Slurm's warning: submit the job again, to resume the run once this
-# one ends.
-if ((status != 0)) && \$stopped && ! \$preempted && ((resubmits > 0)) && [[ -n \$job_id ]]; then
+# one ends. A worker that finished a chunk in this job uses none of its resubmissions.
+finished=false
+if [[ -s \$progress ]]; then finished=true; fi
+rm -f -- "\$progress"
+if ((status != 0)) && \$stopped && ! \$preempted && [[ -n \$job_id ]] &&
+    { ((resubmits > 0)) || \$finished; }; then
     left=\$(squeue -h -j "\$job_id" -o %L 2> /dev/null || true)
     seconds=\$(awk -F : '/^[0-9]+(:[0-9]+)+\$/ {s = 0; for (i = 1; i <= NF; i++) s = s * 60 + \$i
         print s; exit} {print -1; exit}' <<< "\${left:--}")
     if ((seconds >= 0 && seconds <= $warning + 60)); then
-        if submit_again \$((resubmits - 1)); then
+        passed=\$((resubmits - 1))
+        if \$finished; then passed=\$resubmits; fi
+        if submit_again "\$passed"; then
             echo "Out of time: submitted job \$next to resume the run once this one ends."
         else
             echo "Out of time, and could not submit a job to resume the run; submit it again." >&2
         fi
     fi
 fi
+# A worker that stopped because scratch stayed full (status 75) gives up its node, and keeps its
+# place: it submits itself again (up to scratch_resubmits times without progress; finishing a
+# chunk resets the cap).
+if ((status == 75)) && \$worker_job && ! \$preempted && [[ -n \$job_id ]]; then
+    if \$finished || ((scratch_resubmits > 0)); then
+        scratch_passed=\$((scratch_resubmits - 1))
+        if \$finished; then scratch_passed=3; fi
+        if submit_again "\$resubmits" "\$scratch_passed"; then
+            echo "Scratch stayed full: submitted job \$next to continue once this one ends."
+            status=0
+        else
+            echo "Scratch stayed full, and could not submit a job to continue; submit it again." >&2
+        fi
+    else
+        echo "Scratch stayed full with no progress across resubmissions; stopping." >&2
+    fi
+fi
 exit "\$status"
 EOF
-)
+}
 
 mkdir -p -- "$log_dir"
-job_id=$(printf '%s\n' "$script" | sbatch --parsable "${sbatch_options[@]}")
+
+# Several chunks at once: split the sheet here, then submit a worker job per remaining chunk, up
+# to --simultaneous-chunks, skipping workers already queued or running (by their Slurm comment).
+if $node && ((simultaneous > 1)); then
+    split=$(GENESIS_IMAGES_PULLED=1 "$script_dir/run-pipeline.sh" --split-only \
+        --worker-label "$job_name" "$@")
+    count=$(tail -n 1 <<< "$split")
+    chunks=$(sed -n 's/^chunks: //p' <<< "$split")
+    remaining=$(sed -n 's/^remaining: //p' <<< "$split")
+    if [[ ! $count =~ ^[0-9]+$ ]]; then
+        printf 'Could not split the sheet into chunks\n' >&2
+        exit 1
+    fi
+    if ((count > 1)); then
+        remaining=${remaining:-$count}
+        if ((remaining == 0)); then
+            printf 'All %d chunks of %s are already done; nothing submitted.\n' "$count" "$job_name"
+            printf '    status: %s %s\n' "$script_dir/run-status.sh" "$chunks"
+            exit 0
+        fi
+        needed=$((remaining > 0 ? remaining : 1))
+        workers=$((needed < simultaneous ? needed : simultaneous))
+        simultaneous_env=$workers
+        queued=$(squeue --me -h -o '%i|%j|%k' 2> /dev/null || true)
+        queued_comments=""
+        group_ids=""
+        group_names=""
+        active_workers=()
+        while IFS='|' read -r qid qname qcomment; do
+            if [[ -n $qcomment ]]; then
+                queued_comments+="$qcomment"$'\n'
+                if [[ $qcomment == "$job_name"-w* ]]; then
+                    suffix=${qcomment#"$job_name-w"}
+                    if [[ $suffix =~ ^[0-9]+$ ]]; then
+                        active_workers+=("$((10#$suffix))")
+                    fi
+                fi
+            fi
+            if [[ -n $serial ]] &&
+                { [[ $qname == "genesis-serial-$serial" || $qname == "genesis-serial-$serial"-w* ]]; }; then
+                group_ids+="${group_ids:+:}$qid"
+                group_names+="$qname"$'\n'
+            fi
+        done <<< "$queued"
+        to_submit=()
+        active_count=${#active_workers[@]}
+        slots_to_fill=$((workers > active_count ? workers - active_count : 0))
+        for ((number = 1; number <= simultaneous && ${#to_submit[@]} < slots_to_fill; number++)); do
+            label=$(printf '%s-w%02d' "$job_name" "$number")
+            if ! grep -Fxq -- "$label" <<< "$queued_comments"; then
+                to_submit+=("$number")
+            fi
+        done
+        worker_job=true
+        submitted=()
+        newly_submitted=0
+        for number in ${active_workers[@]+"${active_workers[@]}"}; do
+            label=$(printf '%s-w%02d' "$job_name" "$number")
+            submitted+=("$(printf '    worker %d: already queued or running (%s)' \
+                "$number" "$label")")
+        done
+        for number in ${to_submit[@]+"${to_submit[@]}"}; do
+            label=$(printf '%s-w%02d' "$job_name" "$number")
+            serial_worker=$(printf 'genesis-serial-%s-w%02d' "$serial" "$number")
+            set_sbatch_options "$label" "$label" "$serial_worker"
+            command_line=$(printf '%q ' "$script_dir/run-pipeline.sh" --worker "$number" \
+                --worker-label "$job_name" "$@")
+            # In a serial group, if an earlier run had fewer workers (e.g. a 1-chunk run on w01),
+            # singleton alone would not hold this worker back; wait for that run's jobs on the
+            # initial submission only (not in sbatch_options, which submit_again reuses later).
+            extra_dep=()
+            if [[ -n $serial && -n $group_ids ]] &&
+                ! grep -Fxq -- "$serial_worker" <<< "$group_names"; then
+                extra_dep=("--dependency=singleton,afterany:$group_ids")
+            fi
+            job_id=$(job_script | sbatch --parsable "${sbatch_options[@]}" \
+                ${extra_dep[@]+"${extra_dep[@]}"})
+            newly_submitted=$((newly_submitted + 1))
+            submitted+=("$(printf '    worker %d: job %s, log %s' "$number" "$job_id" \
+                "$log_dir/$label-$job_id.out")")
+        done
+        printf 'Submitted %d of %d workers for %d remaining of %d chunks (%s, %s, a whole node each):\n' \
+            "$newly_submitted" "$workers" "$remaining" "$count" "${site_options[*]}" "$time_limit"
+        printf '%s\n' "${submitted[@]}"
+        printf '    status: %s %s\n' "$script_dir/run-status.sh" "$chunks"
+        if [[ -n $serial ]]; then
+            printf '    serial: worker K waits for worker K of the runs queued before it in %s.\n' \
+                "$serial"
+        fi
+        exit 0
+    fi
+fi
+
+# One job: in a serial group of whole nodes, in the queue of the groups' first workers.
+serial_name="genesis-serial-$serial"
+if $node; then serial_name+="-w01"; fi
+set_sbatch_options "$job_name" "" "$serial_name"
+command_line=$(printf '%q ' "$script_dir/run-pipeline.sh" "$@")
+worker_job=false
+simultaneous_env=1
+job_id=$(job_script | sbatch --parsable "${sbatch_options[@]}")
 
 resources="$cpus CPUs, $memory"
 if $node; then resources="a whole node"; fi
@@ -379,6 +543,6 @@ EOF
 if [[ -n $serial ]]; then
     cat << EOF
     serial: group $serial runs one job at a time; this one waits for those queued before it.
-            squeue --me -n genesis-serial-$serial -o '%i %k %T %r'
+            squeue --me -n $serial_name -o '%i %k %T %r'
 EOF
 fi

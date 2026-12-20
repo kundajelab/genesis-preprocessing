@@ -88,7 +88,9 @@ Perlmutter, `$SCRATCH/workspace` and `$CFS/PROJECT/$USER/runs`), where a resourc
 or stops keeps it, for `-resume`. `pixi run submit-pipeline --help` lists the manager's options
 (walltime, QOS, log folder); the [cluster guide](docs/usage/clusters.md) covers references,
 images, accounts and QOS, how to [run on a whole node](docs/usage/clusters.md#run-on-a-whole-node)
-(`-N`) so that tasks never wait in the queue, and how to [queue a series of runs one at a
+(`-N`) so that tasks never wait in the queue, how a long sheet's [chunks run on several
+nodes](docs/usage/clusters.md#chunks-on-several-nodes) at once (`pixi run run-status` shows how
+far they have got), and how to [queue a series of runs one at a
 time](docs/usage/clusters.md#queue-runs-one-at-a-time) with `pixi run submit-series`. The pipeline
 checks the whole sheet before starting any task.
 The sheet can also be an `https` URL ending in `.tsv`; each run saves the sheet it read in its
@@ -233,7 +235,8 @@ The [documentation index](docs/README.md) also links to reference material.
 | Problem | First step |
 | --- | --- |
 | `Missing input TSV` from `pixi run pipeline` | Pixi runs from the checkout folder: give absolute paths, or call `scripts/run-pipeline.sh` directly. |
-| A submitted run stops at its walltime | It resubmits itself once (`--resubmit N` for up to N times); after that, submit it again, or pass `-T` for a longer manager walltime. A preempted run (`-N -Q preempt`) resubmits itself every time. |
+| A submitted run stops at its walltime | It resubmits itself once (`--resubmit N` for up to N times); after that, submit it again, or pass `-T` for a longer manager walltime. A preempted run (`-N -Q preempt`) resubmits itself every time, and so does a chunk worker that finished a chunk. |
+| A chunk failed, or a worker stopped | `pixi run run-status RUN_FOLDER` shows each chunk and worker; submit the same command again to resubmit the missing workers and retry the failed chunks. |
 | Images fail to pull on Perlmutter | Pulls run on the login node before submitting; check that Docker Hub is reachable and rerun. |
 | Reference or input checksum differs | Check which file changed. Preserve the old run and use a new input/run version. |
 | A resumed run repeats some tasks | Check changed inputs, code and reference-cache paths in the Nextflow trace. |

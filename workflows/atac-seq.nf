@@ -96,7 +96,8 @@ workflow {
     sizes_ch = GET_REFERENCES.out.sizes
     indexes = GET_REFERENCES.out.indexes
     // Parameters given on the command line arrive as strings.
-    DOWNLOAD(samples)
+    // A references-only run (workers' first) builds or checks references and processes no samples.
+    DOWNLOAD(params.references_only ? channel.empty() : samples)
     // One tuple per sample, with both mates.
     downloaded = DOWNLOAD.out.downloads
     // Observe each raw mate independently; trimming continues from the original reads.

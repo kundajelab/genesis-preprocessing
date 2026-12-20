@@ -84,7 +84,8 @@ workflow {
         }
     GET_REFERENCES(references, referencesDir)
     sizes_ch = GET_REFERENCES.out.sizes.map { refId, _ref, path -> tuple(refId, path) }
-    SCATAC_DOWNLOAD(samples)
+    // A references-only run (workers' first) builds or checks references and processes no samples.
+    SCATAC_DOWNLOAD(params.references_only ? channel.empty() : samples)
     SCATAC_PSEUDOBULKS(SCATAC_DOWNLOAD.out.downloads, sizes_ch, referencesDir)
     // Collect channels, not publishDir contents: wait for every library's reports.
     multiqcFiles = SCATAC_PSEUDOBULKS.out.multiqc

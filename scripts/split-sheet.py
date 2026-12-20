@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import sys
 import urllib.request
 from pathlib import Path
@@ -130,7 +131,7 @@ def split(sheet: str, folder: Path, chunk_size: int) -> int:
         text = "".join(f"{line}\n" for line in [lines[0], *(body[i] for i in chunk)])
         (folder / name).write_text(text)
     # The plan last, so that an interrupted split is written again rather than reused.
-    temporary = folder / f".{PLAN}.tmp"
+    temporary = folder / f".{PLAN}.{os.getpid()}.tmp"
     temporary.write_text(
         f"source\t{sheet}\nsha256\t{digest}\nchunk_size\t{chunk_size}\n"
         f"chunks\t{len(chunks)}\nsamples\t{len(rows)}\n"

@@ -100,4 +100,4 @@
 <text class="note" x="48" y="798">The intron limit is the longest annotated intron; STAR&#x27;s default suits mammals. Up to 20 loci per read.</text>
 <text class="note" x="48" y="823">featureCounts counts uniquely aligned reads by the sheet&#x27;s strandedness; rRNA and organelle genes stay in the counts.</text>
 <text class="note" x="48" y="848">QC is diagnostic: the forward fraction checks the sheet&#x27;s strandedness. Replicates are never pooled.</text>
-<metadata>Genesis diagram schema 2; workflows/rna-seq.nf SHA256 854dfc42afac46b99b3a2f9ec802cd0e052777a95a37f94f452d2b693b7d995f; schematic animation.</metadata></svg>
+<metadata>Genesis diagram schema 2; workflows/rna-seq.nf SHA256 74db66d4ed215fad0d4be7da5899b971628416912ed24e05cb29a37ba3f315fe; schematic animation.</metadata></svg>

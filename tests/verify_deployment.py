@@ -330,9 +330,7 @@ exit 0
         env={**local, "SLOW_RUN": f"{work.name}/slow/part-0001"}, cwd=work,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )  # fmt: skip
-    deadline = time.monotonic() + 30
-    while not started.exists() and time.monotonic() < deadline:
-        time.sleep(0.1)
+    wait_for_file(started, timeout=30.0)
     process.send_signal(signal.SIGTERM)
     _, errors = process.communicate(timeout=30)
     assert process.returncode == 143, (process.returncode, errors)
@@ -366,6 +364,281 @@ exit 0
     assert launch(str(small)).returncode == 0 and not (small_run / "work").exists()
     result = launch("--chunk-size", "two", str(small))
     assert result.returncode == 2 and "whole number" in result.stderr, result
+
+
+def check_chunk_workers(work: Path) -> None:
+    """run-pipeline.sh --worker: workers running at once share a run's chunks, each run once.
+
+    The first worker builds the references while the others wait; a worker resumes its own
+    claim, adopts one whose worker's job is not running, stops alone on a failed chunk, and
+    claims nothing new while scratch is too full.
+    """
+    work.mkdir(parents=True)
+    runs = work / "runs.txt"
+    started = work / "started"
+    # As Nextflow, the stand-in records each run (its name, whether references-only, and the
+    # worker's WORKER variable), takes DELAY seconds, and fails for the runs in FAIL_RUNS. The run
+    # SLOW_RUN waits to be signalled and then exits 143, as a stopped Nextflow does.
+    pixi = f"""#!/bin/sh
+shift 3
+if [ "$1" = python ]; then shift; exec '{sys.executable}' "$@"; fi
+refs=false
+while [ $# -gt 0 ]; do
+    case "$1" in --workspace) w=$2 ;; --run_name) r=$2 ;; --references_only) refs=$2 ;; esac
+    shift
+done
+printf '%s\\t%s\\t%s\\n' "$r" "$refs" "${{WORKER:-}}" >> '{runs}'
+mkdir -p "$w/$r/work"
+sleep "${{DELAY:-0}}"
+case ",${{FAIL_RUNS:-}}," in *,"$r",*) exit 1 ;; esac
+if [ "$r" = "${{SLOW_RUN:-}}" ]; then
+    trap 'kill "$sleeper" 2>/dev/null; exit 143' TERM
+    sleep 30 &
+    sleeper=$!
+    touch '{started}'
+    wait "$sleeper"
+fi
+exit 0
+"""
+    # squeue lists the jobs in SQUEUE ("COMMENT|STATE" lines); lfs reports USED of 100 KB.
+    squeue = '#!/bin/sh\nprintf "%b" "${SQUEUE:-}"\n'
+    lfs = (
+        '#!/bin/sh\nprintf "/scratch/user\\n  %s  100  150  -  1  10  11  -\\n" "${USED:-0}"\n'
+        "echo 'uid 1 is using default block quota setting'\n"
+    )
+    local = host_environment(
+        work / "tools",
+        {"pixi": pixi, "docker": TRUE, "squeue": squeue, "lfs": lfs},
+        GENESIS_POLL_SECONDS="0.2",
+    )
+    workspace = work / "workspace"
+    samples = [f"s{n}" for n in range(1, 6)]
+
+    def sheet(name: str) -> Path:
+        path = work / f"{name}.tsv"
+        path.write_text("sample_id\tcontrol_sample\n" + "".join(f"{s}\t-\n" for s in samples))
+        return path
+
+    def command(path: Path, *arguments: str) -> list[str]:
+        return [str(ROOT / "scripts/run-pipeline.sh"), "-w", str(workspace), "-R",
+                str(work / "refs"), "--chunk-size", "1", *arguments, str(path)]  # fmt: skip
+
+    def launch(path: Path, *arguments: str, **variables: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            command(path, *arguments), env={**local, **variables}, cwd=work,
+            capture_output=True, text=True, timeout=60,
+        )  # fmt: skip
+
+    def ran(name: str) -> list[tuple[str, str, str]]:
+        """The runs of the run named name: (part, references only, worker), in order."""
+        prefix = f"{work.name}/{name}/"
+        if not runs.exists():
+            return []
+        return [
+            (run.removeprefix(prefix), refs, worker)
+            for run, refs, worker in (line.split("\t") for line in runs.read_text().splitlines())
+            if run.startswith(prefix)
+        ]
+
+    def chunks(name: str) -> Path:
+        return workspace / work.name / name / "chunks"
+
+    parts = [f"part-000{n}" for n in range(1, 6)]
+    label = ["--worker-label", "L"]
+
+    # Split first, as submit-pipeline.sh does; then two workers at once share the chunks: one
+    # builds the references, once, while the other waits; each chunk runs exactly once.
+    both = sheet("both")
+    result = launch(both, "--split-only")
+    assert result.returncode == 0 and result.stdout.splitlines()[-1] == "5", result
+    processes = [
+        subprocess.Popen(
+            command(both, "--worker", str(number)),
+            env={**local, "WORKER": str(number), "DELAY": "0.2"},
+            cwd=work,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )  # fmt: skip
+        for number in (1, 2)
+    ]
+    outputs = [process.communicate(timeout=60) for process in processes]
+    assert [process.returncode for process in processes] == [0, 0], outputs
+    references = [run for run in ran("both") if run[0] == "references"]
+    assert len(references) == 1 and references[0][1] == "true", ran("both")
+    chunk_runs = sorted(run[0] for run in ran("both") if run[0] != "references")
+    assert chunk_runs == parts, ran("both")
+    # The worker that did not build the references waited for it, and both ran chunks.
+    builder = references[0][2]
+    waiter = "2" if builder == "1" else "1"
+    assert f"Worker {waiter} waits for worker {builder}" in outputs[int(waiter) - 1][0], outputs
+    assert all((chunks("both") / f"{part}.done").exists() for part in parts)
+    assert (chunks("both") / "references.done").exists()
+    assert any("All 5 chunks of" in output for output, _ in outputs), outputs
+
+    # Stopped during a chunk, worker 3 keeps its claim. Worker 4 leaves it while worker 3's job
+    # runs, runs the rest, and finds nothing left; worker 3 then resumes its own chunk. Each
+    # worker's progress file lists the chunks it finished.
+    own = sheet("own")
+    assert launch(own, "--split-only", *label).returncode == 0
+    process = subprocess.Popen(
+        command(own, "--worker", "3", *label),
+        env={**local, "WORKER": "3", "SLOW_RUN": f"{work.name}/own/part-0001"}, cwd=work,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    wait_for_file(started, timeout=30.0)
+    process.send_signal(signal.SIGTERM)
+    _, errors = process.communicate(timeout=30)
+    assert process.returncode == 143, (process.returncode, errors)
+    assert "Worker 3 stopped during chunk part-0001" in errors, errors
+    assert not (chunks("own") / "part-0001.done").exists()
+    progress = work / "progress-4.txt"
+    result = launch(
+        own, "--worker", "4", *label, WORKER="4", SQUEUE="L-w03|RUNNING\\nother|RUNNING\\n",
+        GENESIS_PROGRESS_FILE=str(progress),
+    )  # fmt: skip
+    assert result.returncode == 0, result
+    assert "no chunk left to claim; 4 of 5 chunks are done" in result.stdout, result.stdout
+    assert progress.read_text().splitlines() == parts[1:], progress.read_text()
+    # run-status.sh shows each chunk, the references run, and the worker jobs (ignoring other
+    # labels that only share a prefix, like L-whole-w01).
+    status = subprocess.run(
+        [str(ROOT / "scripts/run-status.sh"), str(chunks("own").parent)],
+        env={**local, "SQUEUE": "L-w03|PENDING|77\\nL-whole-w01|RUNNING|99\\nother|RUNNING|5\\n"},
+        capture_output=True, text=True,
+    )  # fmt: skip
+    assert status.returncode == 0, status
+    lines = status.stdout.splitlines()
+    assert lines[0].endswith("own: 5 chunks, 5 samples") and lines[1] == "References: done", lines
+    assert lines[2].split() == ["part-0001", "claimed", "worker", "3", "(PENDING", "77)"], lines
+    assert lines[3].split() == ["part-0002", "done", "worker", "4"], lines
+    assert "4 done, 0 failed, 1 claimed, 0 waiting" in lines, lines
+    assert lines[-1].split() == ["L-w03", "PENDING", "job", "77"], lines
+    assert "L-whole-w01" not in status.stdout, status.stdout
+    # Resuming its own claim advances the generation (g1 -> g2) so a racing adopter cannot run it.
+    result = launch(own, "--worker", "3", *label, WORKER="3", SQUEUE="L-w04|PENDING\\n")
+    assert result.returncode == 0 and "All 5 chunks" in result.stdout, result
+    assert ran("own")[-1] == ("part-0001", "false", "3"), ran("own")
+    assert os.readlink(chunks("own") / "part-0001.claim" / "g2") == "3"
+
+    # A chunk claimed by a worker whose job is not running (here, pending after preemption) is
+    # adopted; the worker whose claim it was finds nothing left.
+    adopt = sheet("adopt")
+    assert launch(adopt, "--split-only").returncode == 0
+    started.unlink()
+    process = subprocess.Popen(
+        command(adopt, "--worker", "3", *label),
+        env={**local, "WORKER": "3", "SLOW_RUN": f"{work.name}/adopt/part-0001"}, cwd=work,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    wait_for_file(started, timeout=30.0)
+    process.send_signal(signal.SIGTERM)
+    assert process.wait(timeout=30) == 143
+    result = launch(adopt, "--worker", "4", *label, WORKER="4", SQUEUE="L-w03|PENDING\\n")
+    assert result.returncode == 0 and "All 5 chunks" in result.stdout, result
+    assert "Worker 4 resumes chunk part-0001, claimed by worker 3" in result.stdout, result.stdout
+    assert ran("adopt")[-5] == ("part-0001", "false", "4"), ran("adopt")
+    count = len(ran("adopt"))
+    result = launch(adopt, "--worker", "3", *label, WORKER="3")
+    assert result.returncode == 0 and len(ran("adopt")) == count, (result, ran("adopt"))
+
+    # A failed chunk stops only its worker; others skip it. Prepared again (--split-only), the
+    # run's workers retry it.
+    failing = sheet("failing")
+    assert launch(failing, "--split-only").returncode == 0
+    result = launch(
+        failing, "--worker", "1", *label, WORKER="1", FAIL_RUNS=f"{work.name}/failing/part-0002"
+    )
+    assert result.returncode == 1, result
+    assert "Chunk part-0002 failed (exit status 1); worker 1 stops" in result.stderr, result
+    assert (chunks("failing") / "part-0002.failed").read_text() == "1\n"
+    result = launch(failing, "--worker", "2", *label, WORKER="2")
+    assert result.returncode == 0, result
+    assert "4 of 5 chunks are done" in result.stdout, result.stdout
+    assert "part-0002" not in [run[0] for run in ran("failing") if run[2] == "2"], ran("failing")
+    assert launch(failing, "--split-only").returncode == 0
+    assert not (chunks("failing") / "part-0002.failed").exists()
+    result = launch(failing, "--worker", "2", *label, WORKER="2")
+    assert result.returncode == 0 and "All 5 chunks" in result.stdout, result
+    assert ran("failing")[-1] == ("part-0002", "false", "2"), ran("failing")
+
+    # A failed references run stops its worker and the others; prepared again, a waiting worker
+    # takes over the lock of the worker whose job is not running.
+    refs = sheet("refs")
+    assert launch(refs, "--split-only").returncode == 0
+    result = launch(refs, "--worker", "1", *label, FAIL_RUNS=f"{work.name}/refs/references")
+    assert result.returncode == 1 and "The references run failed" in result.stderr, result
+    assert ran("refs") == [("references", "true", "")], ran("refs")
+    result = launch(refs, "--worker", "2", *label)
+    assert result.returncode == 1 and "references run" in result.stderr, result
+    assert launch(refs, "--split-only").returncode == 0
+    result = launch(refs, "--worker", "2", *label, WORKER="2", SQUEUE="L-w01|PENDING\\n")
+    assert result.returncode == 0 and "All 5 chunks" in result.stdout, result
+    assert ran("refs")[1] == ("references", "true", "2"), ran("refs")
+
+    # While the lock's worker runs, the others wait for its references run to finish.
+    waiting = sheet("waiting")
+    assert launch(waiting, "--split-only").returncode == 0
+    lock = chunks("waiting") / "references.lock"
+    lock.mkdir()
+    (lock / "g1").symlink_to("1")
+    process = subprocess.Popen(
+        command(waiting, "--worker", "2", *label),
+        env={**local, "WORKER": "2", "SQUEUE": "L-w01|RUNNING\\n"}, cwd=work,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    time.sleep(0.4)
+    assert process.poll() is None and not ran("waiting"), ran("waiting")
+    (chunks("waiting") / "references.done").touch()
+    output, errors = process.communicate(timeout=30)
+    assert process.returncode == 0 and "All 5 chunks" in output, (output, errors)
+    assert "Worker 2 waits for worker 1 to build or check the references" in output, output
+    assert [run[0] for run in ran("waiting")] == parts, ran("waiting")
+
+    # Scratch at least --scratch-limit full: the worker claims nothing and stops with 75, to be
+    # submitted again; signalled while waiting on scratch, it exits 143 (not 75); below it, runs.
+    full = sheet("full")
+    assert launch(full, "--split-only").returncode == 0
+    result = launch(
+        full, "--worker", "1", "--scratch-limit", "80", USED="85",
+        GENESIS_SCRATCH_WAIT_SECONDS="0",
+    )  # fmt: skip
+    assert result.returncode == 75, result
+    assert "Scratch stayed at least 80% full" in result.stderr, result.stderr
+    assert [run[0] for run in ran("full")] == ["references"], ran("full")
+    assert not list(chunks("full").glob("*.claim"))
+    waiter_proc = subprocess.Popen(
+        command(full, "--worker", "1", "--scratch-limit", "80"),
+        env={**local, "USED": "85", "GENESIS_SCRATCH_POLL_SECONDS": "10",
+             "GENESIS_SCRATCH_WAIT_SECONDS": "30"},
+        cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    time.sleep(0.3)
+    waiter_proc.send_signal(signal.SIGTERM)
+    _, waiter_err = waiter_proc.communicate(timeout=30)
+    assert waiter_proc.returncode == 143, (waiter_proc.returncode, waiter_err)
+    assert not list(chunks("full").glob("*.claim"))
+    result = launch(full, "--worker", "1", "--scratch-limit", "80", USED="79")
+    assert result.returncode == 0 and "All 5 chunks" in result.stdout, result
+
+    # Refuses a different --worker-label while jobs with the old label exist.
+    mismatch = sheet("mismatch")
+    assert launch(mismatch, "--split-only", "--worker-label", "OLD").returncode == 0
+    refused_label = launch(
+        mismatch, "--split-only", "--worker-label", "NEW", SQUEUE="OLD-w01|RUNNING\\n"
+    )
+    assert (
+        refused_label.returncode == 2
+        and "already has active worker label OLD" in refused_label.stderr
+    )
+
+    for arguments, message in [
+        (("--worker", "0"), "number from 1"),
+        (("--worker", "x"), "number from 1"),
+        (("--scratch-limit", "101"), "percentage"),
+    ]:
+        refused = launch(both, *arguments)
+        assert refused.returncode == 2 and message in refused.stderr, (arguments, refused)
 
 
 def check_submit_pipeline(work: Path) -> None:
@@ -710,6 +983,215 @@ exit "${EXIT:-0}"
     ):
         assert submit(nersc, "-p", "nersc,test", "-R", str(work / "refs"), given).returncode == 0
         assert f"--job-name={name}" in options(), (given, options())
+
+
+def check_submit_workers(work: Path) -> None:
+    """submit-pipeline.sh -N splits a long sheet and submits a worker job per chunk, up to
+    --simultaneous-chunks; submitted again, it skips the workers queued and retries failures."""
+    calls, scripts = work / "calls", work / "scripts"
+    calls.mkdir(parents=True)
+    scripts.mkdir()
+    # sbatch records each call's options and script in order.
+    sbatch = (
+        f"#!/bin/sh\nn=$(($(ls '{calls}' | wc -l) + 1))\n"
+        f"printf '%s\\n' \"$@\" > '{calls}/'$n\ncat > '{scripts}/'$n\necho $((100 + n))\n"
+    )
+    # pixi runs split-sheet.py with this Python; squeue lists the comments in SQUEUE.
+    pixi = (
+        "#!/bin/sh\nshift 3\n"
+        f'if [ "$1" = python ]; then shift; exec \'{sys.executable}\' "$@"; fi\n'
+    )
+    tools = {
+        "sbatch": sbatch,
+        "podman-hpc": "#!/bin/sh\nexit 0\n",
+        "pixi": pixi,
+        "sacctmgr": account("m1"),
+        "squeue": '#!/bin/sh\nprintf "%b" "${SQUEUE:-}"\n',
+    }
+    nersc = host_environment(work / "nersc", tools, "perlmutter", CFS=str(work / "cfs"))
+    sheet = work / "long.tsv"
+    sheet.write_text("sample_id\tcontrol_sample\n" + "".join(f"s{n}\t-\n" for n in range(1, 6)))
+    small = work / "small.tsv"
+    small.write_text("sample_id\tcontrol_sample\ns1\t-\ns2\t-\n")
+    logs = work / "logs"
+
+    def submit(*arguments: str, **variables: str) -> subprocess.CompletedProcess[str]:
+        for folder in (calls, scripts):
+            for path in folder.iterdir():
+                path.unlink()
+        return subprocess.run(
+            [str(ROOT / "scripts/submit-pipeline.sh"), "-L", str(logs), *arguments],
+            env={**nersc, "SCRATCH": str(work / "scratch"), **variables}, cwd=work,
+            capture_output=True, text=True,
+        )  # fmt: skip
+
+    def submitted() -> list[tuple[list[str], str]]:
+        return [
+            ((calls / str(n)).read_text().splitlines(), (scripts / str(n)).read_text())
+            for n in range(1, len(list(calls.iterdir())) + 1)
+        ]
+
+    run = ["-p", "nersc", "-R", str(work / "refs"), "--chunk-size", "1"]
+    name = f"genesis-{work.name}-long"
+    chunks = work / "scratch/workspace" / work.name / "long/chunks"
+    result = submit("-N", "--simultaneous-chunks", "3", *run, str(sheet), "-resume")
+    assert result.returncode == 0, result
+    assert "Submitted 3 of 3 workers for 5 remaining of 5 chunks" in result.stdout, result.stdout
+    assert f"run-status.sh {chunks}" in result.stdout, result.stdout
+    assert (chunks / "plan.tsv").exists() and (chunks / "worker-label").read_text() == f"{name}\n"
+    jobs = submitted()
+    assert len(jobs) == 3, jobs
+    for number, (options, script) in enumerate(jobs, start=1):
+        label = f"{name}-w{number:02d}"
+        for option in [
+            f"--job-name={label}", f"--comment={label}", f"--output={logs}/{label}-%j.out",
+            "--qos=regular", "--nodes=1", "--exclusive", "--no-requeue", "--signal=B:TERM@300",
+        ]:  # fmt: skip
+            assert option in options, (option, options)
+        text = script.replace("\\", "")
+        assert f"--worker {number} --worker-label {name} -p nersc,node" in text, text
+        assert text.rstrip().endswith('exit "$status"') and "worker_job=true" in text, text
+        assert "GENESIS_SIMULTANEOUS_CHUNKS=3" in text, text
+        assert "-resume" in text, text
+    # Submitted again: workers queued or running (by comment) are left alone, and the chunks that
+    # failed are retried.
+    (chunks / "part-0004.failed").write_text("1\n")
+    result = submit(
+        "-N",
+        "--simultaneous-chunks",
+        "3",
+        *run,
+        str(sheet),
+        SQUEUE=f"202|{name}-w02|{name}-w02\\n205|other|other\\n",
+    )
+    assert result.returncode == 0, result
+    assert "Submitted 2 of 3 workers for 5 remaining of 5 chunks" in result.stdout, result.stdout
+    assert "worker 2: already queued or running" in result.stdout, result.stdout
+    names = [
+        next(option for option in options if option.startswith("--job-name="))
+        for options, _ in submitted()
+    ]
+    assert names == [f"--job-name={name}-w01", f"--job-name={name}-w03"], names
+    assert not (chunks / "part-0004.failed").exists()
+    # When only 1 chunk remains, only 1 worker is submitted; when all are done, none is submitted.
+    for n in range(1, 5):
+        (chunks / f"part-000{n}.done").touch()
+    result = submit("-N", "--simultaneous-chunks", "3", *run, str(sheet))
+    assert result.returncode == 0 and len(submitted()) == 1, (result, submitted())
+    assert "Submitted 1 of 1 workers for 1 remaining of 5 chunks" in result.stdout, result.stdout
+    (chunks / "part-0005.done").touch()
+    (chunks / "references.done").touch()
+    result = submit("-N", "--simultaneous-chunks", "3", *run, str(sheet))
+    assert result.returncode == 0 and not submitted(), (result, submitted())
+    assert "All 5 chunks" in result.stdout and "already done" in result.stdout, result.stdout
+    for n in range(1, 6):
+        (chunks / f"part-000{n}.done").unlink()
+    (chunks / "references.done").unlink()
+    # In a serial group, worker K joins the group's queue for worker K; if an earlier run in the
+    # group had fewer workers (e.g. only w01), extra workers also wait on that earlier job.
+    result = submit(
+        "-N",
+        "-S",
+        "grp",
+        "--simultaneous-chunks",
+        "2",
+        *run,
+        str(sheet),
+        SQUEUE="99|genesis-serial-grp-w01|prev-w01\\n",
+    )
+    assert result.returncode == 0 and "Submitted 2 of 2 workers" in result.stdout, result
+    (opts1, script1), (opts2, script2) = submitted()
+    assert "--job-name=genesis-serial-grp-w01" in opts1 and "--dependency=singleton" in opts1
+    assert not any("afterany:99" in o for o in opts1), opts1
+    assert "--job-name=genesis-serial-grp-w02" in opts2
+    assert "--dependency=singleton,afterany:99" in opts2, opts2
+    # Transient afterany:99 must not be baked into submit_again inside the job script.
+    assert "afterany:99" not in script2, script2
+    # A sheet in one chunk, or one simultaneous chunk, is one job, which is no worker; in a
+    # serial group of whole nodes, it is in the queue of the group's first workers.
+    for arguments in (
+        ["-N", "-p", "nersc", "-R", str(work / "refs"), str(small)],
+        ["-N", "--simultaneous-chunks", "1", *run, str(sheet)],
+    ):
+        result = submit(*arguments)
+        assert result.returncode == 0 and "a whole node" in result.stdout, (arguments, result)
+        ((options, script),) = submitted()
+        assert f"{ROOT}/scripts/run-pipeline.sh --worker" not in script, script
+        assert "worker_job=false" in script, script
+        assert not any(option.startswith("--comment") for option in options), options
+    assert (
+        submit("-N", "-S", "grp", "-p", "nersc", "-R", str(work / "refs"), str(small)).returncode
+        == 0
+    )
+    ((options, _),) = submitted()
+    assert "--job-name=genesis-serial-grp-w01" in options, options
+    for arguments, message in [
+        (("--simultaneous-chunks", "2"), "needs -N"),
+        (("-N", "--simultaneous-chunks", "0"), "number from 1"),
+    ]:
+        refused = submit(*arguments, *run, str(sheet))
+        assert refused.returncode == 2 and message in refused.stderr, (arguments, refused)
+        assert not submitted()
+
+    # The worker's job: stopped because scratch stayed full (75), it submits itself again with
+    # the resubmissions it had, and ends successfully; stopped at the walltime after finishing a
+    # chunk, it submits itself again without using a resubmission.
+    result = submit("-N", "--simultaneous-chunks", "2", *run, str(sheet))
+    assert result.returncode == 0, result
+    ((_, script), _) = submitted()
+    stand_in_run = work / "stand-in-run.sh"
+    wait_ready = work / "wait-ready"
+    stand_in_run.write_text(
+        "#!/bin/bash\n"
+        'if [ -n "${FINISHED:-}" ]; then echo part-0001 >> "$GENESIS_PROGRESS_FILE"; fi\n'
+        'if [ -n "${WAIT:-}" ]; then trap \'kill "$sleeper" 2>/dev/null; exit 143\' TERM; '
+        f'sleep 30 & sleeper=$!; touch "{wait_ready}"; wait "$sleeper"; fi\n'
+        'exit "${EXIT:-0}"\n'
+    )
+    stand_in_run.chmod(0o755)
+    job = work / "job.sh"
+    job.write_text(script.replace(str(ROOT / "scripts/run-pipeline.sh"), str(stand_in_run)))
+    resubmitted = work / "resubmitted.txt"
+    job_tools = {
+        "squeue": '#!/bin/sh\ncase "$*" in *PreemptTime*) echo N/A ;; *) echo "$LEFT" ;; esac\n',
+        "sbatch": (
+            f'#!/bin/sh\n{{ echo "GENESIS_RESUBMITS=$GENESIS_RESUBMITS"; printf \'%s\\n\' "$@"; }}'
+            f" >> '{resubmitted}'\necho 43\n"
+        ),
+    }
+    job_environment = host_environment(work / "job-tools", job_tools)
+
+    def run_job(signalled: bool, **variables: str) -> tuple[int, str]:
+        resubmitted.unlink(missing_ok=True)
+        wait_ready.unlink(missing_ok=True)
+        process = subprocess.Popen(
+            ["bash", str(job)],
+            env={**job_environment, "SLURM_JOB_ID": "7", "LEFT": "1:30", **variables},
+            cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )  # fmt: skip
+        if signalled:
+            wait_for_file(wait_ready)
+            process.send_signal(signal.SIGTERM)
+        output, errors = process.communicate(timeout=30)
+        return process.returncode, output + errors
+
+    status, output = run_job(False, EXIT="75", GENESIS_RESUBMITS="1")
+    assert status == 0 and "Scratch stayed full: submitted job 43" in output, (status, output)
+    lines = resubmitted.read_text().splitlines()
+    assert lines[0] == "GENESIS_RESUBMITS=1" and "--dependency=afterany:7" in lines, lines
+    assert f"--job-name={name}-w01" in lines, lines
+    # Scratch-full resubmission stops once GENESIS_SCRATCH_RESUBMITS reaches 0 with no progress.
+    status, output = run_job(False, EXIT="75", GENESIS_RESUBMITS="1", GENESIS_SCRATCH_RESUBMITS="0")
+    assert status == 75 and not resubmitted.exists(), (status, output)
+    status, output = run_job(
+        False, EXIT="75", FINISHED="1", GENESIS_RESUBMITS="1", GENESIS_SCRATCH_RESUBMITS="0"
+    )
+    assert status == 0 and resubmitted.exists(), (status, output)
+    status, output = run_job(True, WAIT="1", FINISHED="1", GENESIS_RESUBMITS="0")
+    assert status == 143 and "Out of time: submitted job 43" in output, (status, output)
+    assert resubmitted.read_text().splitlines()[0] == "GENESIS_RESUBMITS=0"
+    status, output = run_job(True, WAIT="1", GENESIS_RESUBMITS="0")
+    assert status == 143 and not resubmitted.exists(), (status, output)
 
 
 def check_submit_series(work: Path) -> None:
@@ -1112,7 +1594,9 @@ def main() -> None:
                     functools.partial(check_default_references, folder / "references"),
                     functools.partial(check_pipeline_references, folder / "pipeline"),
                     functools.partial(check_run_chunks, folder / "chunks"),
+                    functools.partial(check_chunk_workers, folder / "workers"),
                     functools.partial(check_submit_pipeline, folder / "submit"),
+                    functools.partial(check_submit_workers, folder / "submit-workers"),
                     functools.partial(check_submit_series, folder / "series"),
                 ]
             )

@@ -32,6 +32,7 @@ SUBMIT_ARGS: Passed to every submit-pipeline.sh call, before the workflow and sh
     -J/--job-name or -n/--run-name, which would give every run the same name.
 
 Watch the group with: squeue --me -n genesis-serial-GROUP -o '%i %k %T %r'
+(With -N, worker jobs are named genesis-serial-GROUP-wKK; use squeue --me -o '%i %j %k %T %r'.)
 EOF
 }
 

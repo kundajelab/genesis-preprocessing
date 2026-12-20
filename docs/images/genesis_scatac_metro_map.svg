@@ -86,4 +86,4 @@
 <text class="note" x="48" y="798">Starts from published fragments and a cell list. Organelle fragments and unlisted barcodes are counted, then dropped.</text>
 <text class="note" x="48" y="823">Each group gets MACS3 peaks, a per-base cut-site bigWig (first and last fragment base), FRiP and TSS enrichment.</text>
 <text class="note" x="48" y="848">QC is diagnostic, with no plant thresholds. Groups stay within one library; libraries are never pooled.</text>
-<metadata>Genesis diagram schema 2; workflows/scatac-seq.nf SHA256 25083a1091f5b575e2bad6f4b408ecb3e39aa9f38abb8dfeb01933b8dfb391ef; schematic animation.</metadata></svg>
+<metadata>Genesis diagram schema 2; workflows/scatac-seq.nf SHA256 81047d5ff915eb26929aed10731119de913714e7da0660221dccca414c742945; schematic animation.</metadata></svg>

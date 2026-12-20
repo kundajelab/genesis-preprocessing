@@ -157,7 +157,8 @@ workflow {
         .mix(GET_WHITELIST.out.whitelist)
         .mix(channel.of(tuple('-', [])))
     // One task per run (lane), fetched and converted at once; a library's runs are mapped together.
-    DOWNLOAD_SCATAC_READS(samples.flatMap { meta ->
+    // A references-only run (workers' first) builds or checks references and processes no samples.
+    DOWNLOAD_SCATAC_READS((params.references_only ? channel.empty() : samples).flatMap { meta ->
         meta.runs.collect { run -> tuple(meta, run) }
     })
     libraries = DOWNLOAD_SCATAC_READS.out.reads

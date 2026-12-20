@@ -108,7 +108,8 @@ workflow {
         .join(annotations, failOnDuplicate: true, failOnMismatch: true)
         .map { _id, ref, fasta, _ref, gtf, _rrna, _maxIntron -> tuple(ref, fasta, gtf) }, referencesDir)
     // Parameters given on the command line arrive as strings.
-    DOWNLOAD(samples)
+    // A references-only run (workers' first) builds or checks references and processes no samples.
+    DOWNLOAD(params.references_only ? channel.empty() : samples)
     // A single read path for SE, a list for PE.
     downloaded = DOWNLOAD.out.downloads.map { meta, mates ->
         tuple(meta, mates.size() == 1 ? mates[0] : mates)

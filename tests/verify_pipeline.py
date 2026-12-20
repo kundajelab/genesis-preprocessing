@@ -1335,6 +1335,35 @@ def check_persist_dir(work: Path, sheet: Path) -> None:
     assert any((case / "work").iterdir()), "no work directory"
 
 
+def check_references_only(work: Path, sheet: Path) -> None:
+    """--references_only builds each reference the sheet needs, once, and processes no samples;
+    then, with every product current, it runs nothing. Chunk workers run it before any chunk."""
+    case = work / "cases" / "references-only"
+    case.mkdir(parents=True)
+    shutil.copy2(work / "limits.config", case / "limits.config")
+    references = case / "references"
+    references.mkdir()
+    # The sheet's own: other phases add FASTAs to the fixture's folder meanwhile.
+    fastas = sorted(
+        {row["reference_fasta"] for row in csv.DictReader(sheet.open(), delimiter="\t")}
+    )
+    for name in fastas:
+        shutil.copy2(work / "references" / name, references / name)
+    assert run_pipeline(case, sheet, extra=["--references_only", "true"]).returncode == 0
+    processes = sorted(row["name"].split(" (")[0] for row in trace_rows(case))
+    built = [f"GET_REFERENCES:{name}" for name in ("BWA_MEM3_INDEX", "CHROM_SIZES")]
+    assert processes == sorted(built * len(fastas)), processes
+    assert not list((case / "published").rglob("*.metadata.tsv")), "samples were processed"
+    # Stub runs publish no products; with valid ones there, as a real run leaves, nothing runs.
+    for name in fastas:
+        reference_products(references, name.removesuffix(".fa.gz"), None)
+    assert (
+        run_pipeline(case, sheet, suffix="again", extra=["--references_only", "true"]).returncode
+        == 0
+    )
+    assert trace_rows(case, "again") == [], trace_rows(case, "again")
+
+
 def check_reference_rebuild(work: Path, sheet: Path, *, docker: bool) -> None:
     """Rebuild a reference only when its FASTA hash or a recorded product size is off.
 
@@ -1540,6 +1569,7 @@ def main() -> None:
             else:
                 phases.append(functools.partial(check_failures, work, sheet))
                 phases.append(functools.partial(check_persist_dir, work, sheet))
+                phases.append(functools.partial(check_references_only, work, sheet))
             in_parallel(phases)
             if args.docker:
                 # After the phases above, which read the references folder this changes.

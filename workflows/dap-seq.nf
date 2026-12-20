@@ -186,7 +186,8 @@ workflow {
     sizes_ch = GET_REFERENCES.out.sizes
     indexes = GET_REFERENCES.out.indexes
     // Parameters given on the command line arrive as strings.
-    DOWNLOAD(samples)
+    // A references-only run (workers' first) builds or checks references and processes no samples.
+    DOWNLOAD(params.references_only ? channel.empty() : samples)
     // A treatment whose control was skipped (DOWNLOAD) has no peaks. A merged experiment's record
     // reports its skipped libraries (experimentPlan).
     def merged = experiments.values().collectMany { experiment -> experiment.treatments } as Set
