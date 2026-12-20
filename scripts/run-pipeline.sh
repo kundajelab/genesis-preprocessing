@@ -511,18 +511,31 @@ function run_forwarding {
 }
 
 run_folder="$workspace/$run_name"
+publish_base="${persist_dir:+$persist_dir/$run_name}"
+publish_base="${publish_base:-$run_folder}"
 chunks="$run_folder/chunks"
 
-# A local sheet of at most chunk_size lines after its header fits in one chunk, unless the run
-# was split before; split-sheet.py then checks the sheet still matches.
-if ((chunk_size > 0)) && ! $remote_sheet && [[ ! -e $chunks/plan.tsv ]] &&
-    (($(awk 'END {print NR}' "$sheet") <= chunk_size + 1)); then
+# Skip split-sheet.py only for a fresh small local sheet with no existing outputs to filter out.
+has_existing_outputs=false
+if [[ -d $publish_base/output ]]; then
+    has_existing_outputs=true
+else
+    for existing_part in "$publish_base"/part-*/output; do
+        if [[ -d $existing_part ]]; then
+            has_existing_outputs=true
+            break
+        fi
+    done
+fi
+if ((chunk_size > 0)) && ! $remote_sheet && ! $has_existing_outputs &&
+    [[ ! -e $chunks/plan.tsv ]] && (($(awk 'END {print NR}' "$sheet") <= chunk_size + 1)); then
     chunk_size=0
 fi
 count=1
 if ((chunk_size > 0)); then
     count=$(pixi run --manifest-path "$repo_dir" \
-        python "$script_dir/split-sheet.py" --chunk-size "$chunk_size" "$sheet" "$chunks" |
+        python "$script_dir/split-sheet.py" --chunk-size "$chunk_size" \
+        --output-dir "$publish_base" --workflow "$workflow" "$sheet" "$chunks" |
         tail -n 1)
     if [[ ! $count =~ ^[0-9]+$ ]]; then
         printf 'Could not split %s into chunks\n' "$sheet" >&2
@@ -533,7 +546,7 @@ if $split_only; then
     # Workers retry the chunks, and the references run, that failed. scripts/run-status.sh finds
     # their jobs by the label. Refuse a different label while jobs of the old label exist, since
     # new workers would not see the old ones as active and would steal their chunks.
-    if ((chunk_size > 0 && count > 1)); then
+    if ((chunk_size > 0 && count > 0)) && [[ -e $chunks/plan.tsv ]]; then
         if [[ -n $worker_label && -e $chunks/worker-label ]]; then
             old_label=$(< "$chunks/worker-label")
             if [[ -n $old_label && $old_label != "$worker_label" ]] &&
@@ -571,7 +584,12 @@ if $split_only; then
     printf '%d\n' "$count"
     exit 0
 fi
-if ((chunk_size > 0 && count > 1)); then
+if ((chunk_size > 0 && count == 0)); then
+    printf 'All samples of %s already have outputs in %s; nothing to run.\n' \
+        "$run_name" "$publish_base"
+    exit 0
+fi
+if ((chunk_size > 0)) && [[ -e $chunks/plan.tsv ]]; then
     # Each chunk is a run of its own, with these settings.
     chunk_options=(-p "$profile" -w "$workspace" -R "$references" --workflow "$workflow"
         --chunk-size 0)
@@ -647,8 +665,6 @@ for ((i = 0; i < ${#arguments[@]}; i++)); do
     esac
 done
 if [[ $work != /* ]]; then work="$run_folder/$work"; fi
-publish_base="${persist_dir:+$persist_dir/$run_name}"
-publish_base="${publish_base:-$run_folder}"
 # Summarize a run that wrote trace files, while its work folder still exists.
 traces=("$publish_base"/trace/execution_trace_*.txt)
 if [[ -e ${traces[0]} && -d $work ]]; then

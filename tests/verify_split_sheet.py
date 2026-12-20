@@ -20,12 +20,21 @@ def row(sample: str, control: str = "-", group: str = "") -> str:
     return f"{sample}\tZea_mays\t{url}\t-\t{control}\tzm.fa.gz\t{group}\n"
 
 
-def split(sheet: str | Path, folder: Path, size: int) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [sys.executable, str(SCRIPT), "--chunk-size", str(size), str(sheet), str(folder)],
-        capture_output=True,
-        text=True,
-    )
+def split(
+    sheet: str | Path,
+    folder: Path,
+    size: int,
+    *,
+    output_dir: Path | None = None,
+    workflow: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    command = [sys.executable, str(SCRIPT), "--chunk-size", str(size)]
+    if output_dir is not None:
+        command += ["--output-dir", str(output_dir)]
+    if workflow is not None:
+        command += ["--workflow", workflow]
+    command += [str(sheet), str(folder)]
+    return subprocess.run(command, capture_output=True, text=True)
 
 
 def samples(path: Path) -> list[str]:
@@ -181,6 +190,148 @@ def check_url(work: Path) -> None:
         server.server_close()
 
 
+def check_skip_existing_outputs(work: Path) -> None:
+    """Samples and merge_groups with completed outputs are skipped before chunking; controls
+    still needed by uncompleted treatments stay; finished plans extend cleanly."""
+    # DAP-seq: completed treatments/merge_groups/unused controls skipped; needed controls,
+    # partial outputs and download failures stay.
+    out = work / "dap_out"
+    p1 = out / "part-0001" / "output" / "Zea_mays"
+    for folder, files in [
+        (p1 / "t1", ["t1.cpm.bw", "t1.peaks.rpm.tsv"]),
+        (p1 / "t_softfail", ["t_softfail.cpm.bw", "t_softfail.failure-reason.txt"]),
+        (p1 / "t_dlfail", ["t_dlfail.download-errors.log", "t_dlfail.failure-reason.txt"]),
+        (p1 / "t_partial", ["t_partial.metadata.tsv"]),
+        (p1 / "expA", ["expA.cpm.bw", "expA.peaks.rpm.tsv"]),
+        (p1 / "c1", ["c1.cpm.bw"]),
+        (p1 / "c2", ["c2.cpm.bw"]),
+    ]:
+        folder.mkdir(parents=True)
+        for name in files:
+            (folder / name).write_text("ok\n")
+    sheet = work / "dap_inc.tsv"
+    sheet.write_text(
+        HEADER
+        + row("c1")
+        + row("t1", "c1")
+        + row("t_softfail", "c1")
+        + row("e1", "c1", "expA")
+        + row("e2", "c1", "expA")
+        + row("c2")
+        + row("t_new", "c2")
+        + row("t_dlfail", "-")
+        + row("t_partial", "-")
+    )
+    # Fresh chunks dir (purged scratch) with part-0001 in output_dir: starts at part-0002.
+    chunks = work / "dap_chunks"
+    result = split(sheet, chunks, 2, output_dir=out, workflow="dap-seq")
+    assert result.returncode == 0 and result.stdout == "2\n", result
+    assert sorted(p.name for p in chunks.glob("part-*.tsv")) == ["part-0002.tsv", "part-0003.tsv"]
+    assert samples(chunks / "part-0002.tsv") == ["c2", "t_new"]
+    assert samples(chunks / "part-0003.tsv") == ["t_dlfail", "t_partial"]
+    # Reusing the plan (as workers do) succeeds even though part-0001.tsv is not in chunks/.
+    again = split(sheet, chunks, 2, output_dir=out, workflow="dap-seq")
+    assert again.returncode == 0 and again.stdout == "2\n", again
+
+    # Extending a finished plan: mark part-0002 and part-0003 done, add outputs + a new sample.
+    for part in ("part-0002", "part-0003"):
+        (chunks / f"{part}.done").touch()
+    (chunks / "references.done").touch()
+    p2 = out / "part-0002" / "output" / "Zea_mays"
+    for name in ("t_new", "t_dlfail", "t_partial"):
+        (p2 / name).mkdir(parents=True)
+        (p2 / name / f"{name}.cpm.bw").write_text("ok\n")
+        (p2 / name / f"{name}.peaks.rpm.tsv").write_text("ok\n")
+    # Remove download-errors.log from p1/t_dlfail isn't needed: p2/t_dlfail is complete.
+    sheet2 = work / "dap_inc2.tsv"
+    sheet2.write_text(sheet.read_text() + row("t_extra", "c2"))
+    extended = split(sheet2, chunks, 2, output_dir=out, workflow="dap-seq")
+    assert extended.returncode == 0 and extended.stdout == "3\n", extended
+    assert samples(chunks / "part-0004.tsv") == ["c2", "t_extra"]
+    assert not (chunks / "references.done").exists()
+    # Changing the sheet while part-0004 is NOT done is still refused.
+    sheet3 = work / "dap_inc3.tsv"
+    sheet3.write_text(sheet2.read_text() + row("t_another", "-"))
+    refused = split(sheet3, chunks, 2, output_dir=out, workflow="dap-seq")
+    assert refused.returncode == 2 and "would no longer match" in refused.stderr, refused
+
+    # All rows already completed -> returns 0 and writes nothing.
+    done_sheet = work / "all_done.tsv"
+    done_sheet.write_text(HEADER + row("c1") + row("t1", "c1"))
+    zero = split(done_sheet, work / "zero_chunks", 2, output_dir=out, workflow="dap-seq")
+    assert zero.returncode == 0 and zero.stdout == "0\n", zero
+    assert not (work / "zero_chunks").exists()
+
+    # Workflow-specific markers: atac-seq, rna-seq, tss-seq, scatac-seq.
+    for workflow, complete_files, partial_files in [
+        ("atac-seq", ["qc/a1.atac_qc_mqc.tsv"], ["a2.fragments.bed.gz"]),
+        ("rna-seq", ["qc/a1.rna_qc_mqc.tsv", "a1.cpm.bw"], ["qc/a2.rna_qc_mqc.tsv"]),
+        ("tss-seq", ["qc/a1.tss_qc_mqc.tsv"], ["a2.ctss.tsv.gz"]),
+        (
+            "scatac-seq",
+            ["qc/a1.cells.tsv", "groups/g1/a1.g1.scatac_qc_mqc.tsv"],
+            ["qc/a2.cells.tsv"],
+        ),
+    ]:
+        wf_out = work / f"out_{workflow}"
+        for sample_id, files in [("a1", complete_files), ("a2", partial_files)]:
+            base = wf_out / "output" / "Zea_mays" / sample_id
+            for rel in files:
+                path = base / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("ok\n")
+        wf_sheet = work / f"{workflow}.tsv"
+        wf_sheet.write_text("sample_id\tspecies\na1\tZea_mays\na2\tZea_mays\n")
+        wf_chunks = work / f"chunks_{workflow}"
+        res = split(wf_sheet, wf_chunks, 10, output_dir=wf_out, workflow=workflow)
+        assert res.returncode == 0 and res.stdout == "1\n", (workflow, res)
+        assert (wf_chunks / "part-0001.tsv").read_text() == "sample_id\tspecies\na2\tZea_mays\n"
+
+    # A DAP-seq merge_group whose merged outputs exist, but one member has a *.download-errors.log,
+    # must NOT be skipped so the failed member is retried.
+    mg_out = work / "out_mg_partial"
+    mg_dir = mg_out / "output/Zea_mays/grp1"
+    mg_dir.mkdir(parents=True)
+    (mg_dir / "grp1.bw").write_text("bw\n")
+    (mg_dir / "grp1.peaks.narrow.tsv").write_text("pk\n")
+    m2_dir = mg_out / "output/Zea_mays/m2"
+    m2_dir.mkdir(parents=True)
+    (m2_dir / "m2.download-errors.log").write_text("failed\n")
+    ctrl_dir = mg_out / "output/Zea_mays/c1"
+    ctrl_dir.mkdir(parents=True)
+    (ctrl_dir / "c1.bw").write_text("bw\n")
+    mg_sheet = work / "mg_partial.tsv"
+    mg_sheet.write_text(HEADER + row("c1") + row("m1", "c1", "grp1") + row("m2", "c1", "grp1"))
+    mg_chunks = work / "chunks_mg_partial"
+    res = split(mg_sheet, mg_chunks, 10, output_dir=mg_out, workflow="dap-seq")
+    assert res.returncode == 0 and res.stdout == "1\n", res
+    assert not mg_chunks.exists()
+
+    # Extending a finished plan when output_dir has a higher part number creates non-contiguous
+    # parts (e.g. part-0001 + part-0003) that still validate cleanly on reuse.
+    gap_out = work / "out_gap"
+    gap_p1 = gap_out / "part-0001/output/Zea_mays/s1/qc"
+    gap_p1.mkdir(parents=True)
+    (gap_p1 / "s1.atac_qc_mqc.tsv").write_text("ok\n")
+    (gap_out / "part-0002/output/Zea_mays").mkdir(parents=True)
+    gap_sheet1 = work / "gap1.tsv"
+    gap_sheet1.write_text("sample_id\tspecies\ns1\tZea_mays\ns2\tZea_mays\n")
+    gap_chunks = work / "chunks_gap"
+    gap_chunks.mkdir()
+    (gap_chunks / "part-0001.tsv").write_text("sample_id\tspecies\ns1\tZea_mays\n")
+    (gap_chunks / "part-0001.done").touch()
+    (gap_chunks / "plan.tsv").write_text(
+        "source\told.tsv\nsha256\told\nchunk_size\t1\nchunks\t1\n"
+        "first_part\t1\nlast_part\t1\nsamples\t1\nskipped\t0\n"
+    )
+    res = split(gap_sheet1, gap_chunks, 1, output_dir=gap_out, workflow="atac-seq")
+    assert res.returncode == 0 and res.stdout == "2\n", res
+    assert (gap_chunks / "part-0003.tsv").is_file()
+    # Reusing the same non-contiguous plan must succeed instead of complaining about part-0002.
+    reuse = split(gap_sheet1, gap_chunks, 1, output_dir=gap_out, workflow="atac-seq")
+    assert reuse.returncode == 0 and reuse.stdout == "2\n", reuse
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="genesis-split-") as temporary:
         work = Path(temporary)
@@ -191,6 +342,7 @@ def main() -> None:
         check_plan(work)
         check_problems(work)
         check_url(work)
+        check_skip_existing_outputs(work)
     print(
         "PASS: sheet chunks keep controls and merge groups with samples, in order; plans reused or "
         "refused"

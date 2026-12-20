@@ -640,6 +640,56 @@ exit 0
         refused = launch(both, *arguments)
         assert refused.returncode == 2 and message in refused.stderr, (arguments, refused)
 
+    # Existing completed outputs under publish_base skip already-finished samples before chunking
+    # (even when the sheet fits in one chunk and work/ was deleted).
+    inc = work / "inc.tsv"
+    inc.write_text(
+        "sample_id\tspecies\tcontrol_sample\ns1\tZea_mays\t-\ns2\tZea_mays\t-\ns3\tZea_mays\t-\n"
+    )
+    persist = work / "persist_inc"
+    for done_id in ("s1", "s2"):
+        out_dir = persist / work.name / "inc" / "output" / "Zea_mays" / done_id
+        out_dir.mkdir(parents=True)
+        (out_dir / f"{done_id}.cpm.bw").write_text("ok\n")
+    res = subprocess.run(
+        [
+            str(ROOT / "scripts/run-pipeline.sh"),
+            "-w", str(workspace),
+            "-P", str(persist),
+            "-R", str(work / "refs"),
+            "--chunk-size", "10",
+            str(inc),
+        ],
+        env=local, cwd=work, capture_output=True, text=True, timeout=60,
+    )  # fmt: skip
+    assert res.returncode == 0, res
+    inc_chunks = workspace / work.name / "inc" / "chunks"
+    assert (inc_chunks / "part-0001.tsv").read_text().splitlines() == [
+        "sample_id\tspecies\tcontrol_sample",
+        "s3\tZea_mays\t-",
+    ]
+    assert (inc_chunks / "part-0001.done").exists()
+    # Once s3 also has completed outputs and a fresh sheet is run, nothing runs.
+    out_s3 = persist / work.name / "inc" / "part-0001" / "output" / "Zea_mays" / "s3"
+    out_s3.mkdir(parents=True)
+    (out_s3 / "s3.cpm.bw").write_text("ok\n")
+    inc_all_done = work / "inc_all_done.tsv"
+    inc_all_done.write_text(inc.read_text())
+    res_done = subprocess.run(
+        [
+            str(ROOT / "scripts/run-pipeline.sh"),
+            "-w", str(workspace),
+            "-P", str(persist),
+            "-R", str(work / "refs"),
+            "-n", f"{work.name}/inc",
+            "--chunk-size", "10",
+            str(inc_all_done),
+        ],
+        env=local, cwd=work, capture_output=True, text=True, timeout=60,
+    )  # fmt: skip
+    assert res_done.returncode == 0, res_done
+    assert len([r for r in ran("inc") if r[0] == "part-0001"]) == 1, ran("inc")
+
 
 def check_submit_pipeline(work: Path) -> None:
     """submit-pipeline.sh queues run-pipeline.sh, its arguments unchanged, with site settings."""

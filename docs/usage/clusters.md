@@ -110,8 +110,11 @@ sample. A DAP-seq sample stays in its control's chunk, and the rows of a `merge_
 chunk. Pass `--chunk-size N` (a `run-pipeline.sh` option, after `submit-pipeline`'s own) for
 another size, or `--chunk-size 0` to run the whole sheet as one run. A smaller sheet is one
 ordinary run. The chunks are kept in `WORKSPACE/RUN_NAME/chunks/`, where each chunk that succeeds
-is marked `part-NNNN.done`. Running it again skips the chunks done and resumes the rest, which
-needs the same sheet and chunk size.
+is marked `part-NNNN.done`. Before computing chunks, any sample or `merge_group` that already has
+completed outputs under `PUBLISH_BASE/output/` or `PUBLISH_BASE/part-*/output/` is skipped (except
+DAP-seq controls still referenced by an uncompleted treatment), so rows added to a sheet run in new
+chunks without rerunning finished samples even after work folders have been deleted. Running it
+again skips the chunks done and resumes the rest.
 
 Without `-N`, or with `--simultaneous-chunks 1`, the chunks run one after another in one job, and
 the first that fails stops the run.

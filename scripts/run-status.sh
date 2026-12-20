@@ -65,7 +65,8 @@ function worker_state {
     printf '%s\n' "${found:-no job}"
 }
 
-samples=$(awk -F '\t' '$1 == "samples" {print $2}' "$chunks/plan.tsv")
+samples=$(awk -F '\t' '$1 == "total_samples" {t = $2} $1 == "samples" {s = $2}
+    END {print (t != "" ? t : s)}' "$chunks/plan.tsv")
 count=$(awk -F '\t' '$1 == "chunks" {print $2}' "$chunks/plan.tsv")
 printf 'Run %s: %s chunks, %s samples\n' "$(dirname -- "$chunks")" "$count" "$samples"
 if [[ -e $chunks/references.done ]]; then

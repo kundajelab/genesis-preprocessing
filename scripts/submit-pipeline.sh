@@ -444,7 +444,11 @@ if $node && ((simultaneous > 1)); then
         printf 'Could not split the sheet into chunks\n' >&2
         exit 1
     fi
-    if ((count > 1)); then
+    if ((count == 0)); then
+        printf 'All samples of %s already have outputs; nothing submitted.\n' "$job_name"
+        exit 0
+    fi
+    if ((count > 1)) || [[ -n $chunks && $remaining == 0 ]]; then
         remaining=${remaining:-$count}
         if ((remaining == 0)); then
             printf 'All %d chunks of %s are already done; nothing submitted.\n' "$count" "$job_name"
