@@ -218,7 +218,10 @@ if [[ -z $job_name ]]; then
     if [[ $folder != /* && $folder != http://* && $folder != https://* ]]; then
         folder="$PWD/$folder"
     fi
-    job_name="genesis-$(basename -- "$(dirname -- "$folder")")-$(basename -- "${sheet:-run}" .tsv)"
+    sheet_base=$(basename -- "${sheet:-run}")
+    sheet_base=${sheet_base%.gz}
+    sheet_base=${sheet_base%.tsv}
+    job_name="genesis-$(basename -- "$(dirname -- "$folder")")-$sheet_base"
 fi
 
 # Where the manager job goes, by site.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import gzip
 import http.server
 import subprocess
 import sys
@@ -170,6 +171,7 @@ def check_url(work: Path) -> None:
     served = work / "served"
     served.mkdir()
     (served / "remote.tsv").write_text(HEADER + row("a") + row("b"))
+    (served / "remote.tsv.gz").write_bytes(gzip.compress((HEADER + row("a") + row("b")).encode()))
 
     class Quiet(http.server.SimpleHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002 (overrides)
@@ -185,6 +187,21 @@ def check_url(work: Path) -> None:
         assert result.returncode == 0 and result.stdout == "2\n", result
         assert samples(work / "remote/part-0002.tsv") == ["b"]
         assert url in (work / "remote/plan.tsv").read_text()
+        gz_url = f"http://127.0.0.1:{server.server_address[1]}/remote.tsv.gz"
+        gz_result = split(gz_url, work / "remote-gz", 1)
+        assert gz_result.returncode == 0 and gz_result.stdout == "2\n", gz_result
+        assert samples(work / "remote-gz/part-0002.tsv") == ["b"]
+        # Same uncompressed content has the same sha256, so plan reuse works across .tsv/.tsv.gz.
+        reuse = split(gz_url, work / "remote", 1)
+        assert reuse.returncode == 0 and reuse.stdout == "2\n", reuse
+        local_gz = work / "local.tsv.gz"
+        local_gz.write_bytes(gzip.compress((HEADER + row("a") + row("b") + row("c")).encode()))
+        local_res = split(local_gz, work / "local-gz", 2)
+        assert local_res.returncode == 0 and local_res.stdout == "2\n", local_res
+        assert samples(work / "local-gz/part-0002.tsv") == ["c"]
+        bad_gz = work / "corrupt.tsv.gz"
+        bad_gz.write_bytes(b"not gzip data")
+        assert split(bad_gz, work / "corrupt-gz", 1).returncode == 2
     finally:
         server.shutdown()
         server.server_close()

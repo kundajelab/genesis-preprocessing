@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import gzip
 import json
 import os
 import re
@@ -699,6 +700,29 @@ exit 0
     )  # fmt: skip
     assert res_done.returncode == 0, res_done
     assert len([r for r in ran("inc") if r[0] == "part-0001"]) == 1, ran("inc")
+    # Gzipped local sheet: default run_name strips .tsv.gz and chunking does not use raw wc -l.
+    gz_sheet = work / "gzsheet.tsv.gz"
+    gz_sheet.write_bytes(
+        gzip.compress(
+            b"sample_id\tspecies\tcontrol_sample\n"
+            b"g1\tZea_mays\t-\ng2\tZea_mays\t-\ng3\tZea_mays\t-\n"
+        )
+    )
+    res_gz = subprocess.run(
+        [
+            str(ROOT / "scripts/run-pipeline.sh"),
+            "-w", str(workspace),
+            "-R", str(work / "refs"),
+            "--chunk-size", "2",
+            str(gz_sheet),
+        ],
+        env=local, cwd=work, capture_output=True, text=True, timeout=60,
+    )  # fmt: skip
+    assert res_gz.returncode == 0 and "All 2 chunks" in res_gz.stdout, res_gz
+    assert (workspace / work.name / "gzsheet/chunks/part-0002.tsv").read_text().splitlines() == [
+        "sample_id\tspecies\tcontrol_sample",
+        "g3\tZea_mays\t-",
+    ]
 
 
 def check_submit_pipeline(work: Path) -> None:
@@ -1048,6 +1072,7 @@ exit "${EXIT:-0}"
     for given, name in (
         ("Zea_mays/rna.tsv", "genesis-Zea_mays-rna"),
         ("https://example.org/sheets/Sorghum_bicolor/rna.tsv", "genesis-Sorghum_bicolor-rna"),
+        ("https://example.org/sheets/Sorghum_bicolor/rna.tsv.gz", "genesis-Sorghum_bicolor-rna"),
     ):
         assert submit(nersc, "-p", "nersc,test", "-R", str(work / "refs"), given).returncode == 0
         assert f"--job-name={name}" in options(), (given, options())

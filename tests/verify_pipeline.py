@@ -1335,6 +1335,27 @@ def check_persist_dir(work: Path, sheet: Path) -> None:
     assert any((case / "work").iterdir()), "no work directory"
 
 
+def check_gzipped_sheet(work: Path, sheet: Path) -> None:
+    """A gzipped sample sheet (.tsv.gz) is accepted, decompressed into trace/, and strips .tsv.gz
+    from its default run_name."""
+    case = work / "cases" / "gzipped-sheet"
+    case.mkdir(parents=True)
+    shutil.copy2(work / "limits.config", case / "limits.config")
+    references = case / "references"
+    references.mkdir()
+    for name in sorted(
+        {row["reference_fasta"] for row in csv.DictReader(sheet.open(), delimiter="\t")}
+    ):
+        shutil.copy2(work / "references" / name, references / name)
+    gz_sheet = case / "samples.tsv.gz"
+    plain = sheet.read_bytes()
+    gz_sheet.write_bytes(gzip.compress(plain))
+    assert run_pipeline(case, gz_sheet, extra=["--references_only", "true"]).returncode == 0
+    saved = saved_sheets(case)
+    assert len(saved) == 1 and saved[0].read_bytes() == plain, saved
+    assert saved[0].parent.parent == case / "published" / "gzipped-sheet" / "samples", saved
+
+
 def check_references_only(work: Path, sheet: Path) -> None:
     """--references_only builds each reference the sheet needs, once, and processes no samples;
     then, with every product current, it runs nothing. Chunk workers run it before any chunk."""
@@ -1570,6 +1591,7 @@ def main() -> None:
                 phases.append(functools.partial(check_failures, work, sheet))
                 phases.append(functools.partial(check_persist_dir, work, sheet))
                 phases.append(functools.partial(check_references_only, work, sheet))
+                phases.append(functools.partial(check_gzipped_sheet, work, sheet))
             in_parallel(phases)
             if args.docker:
                 # After the phases above, which read the references folder this changes.
