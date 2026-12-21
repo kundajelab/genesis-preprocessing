@@ -56,7 +56,10 @@ process DOWNLOAD_SRA {
         # compressed FASTQs, except for aligned runs.
         sra-split --skip-technical --complete '${run}.sra' ${task.cpus} 1 ${outputs} > counts.tsv ||
             status=\$?
-        if (( status != 0 )); then
+        if (( status == 2 )); then
+            SRA_REASON="NCBI's reference server failed while converting its aligned .sra file"
+            return 2
+        elif (( status != 0 )); then
             echo "${run}: sra-split failed" >&2
             return 1
         fi

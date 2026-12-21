@@ -22,7 +22,9 @@
 #
 # Prints, on stdout, "spots<TAB>N"; with --complete, "complete<TAB>N", the spots written; and then
 # "READ<TAB>RECORDS" for each read number seen, written or not, for the caller to check the
-# layout. Exits 1 when a tool fails or the reads converted do not add up to the run's spots.
+# layout. Exits 2 when fasterq-dump on an aligned run fails every retry due to a remote NCBI
+# reference/VFS server error (so DOWNLOAD_SRA can fall back to DOWNLOAD_URLS). Exits 1 when a tool
+# fails otherwise or the reads converted do not add up to the run's spots.
 #
 # Used by DOWNLOAD_SRA and DOWNLOAD_SCATAC_READS. Nextflow puts this folder,
 # workflows/bin/ beside the workflow scripts, on each task's PATH, inside the container too; the
@@ -214,15 +216,42 @@ if vdb-dump --table_enum "$sra" | grep -q '^tbl *: *PRIMARY_ALIGNMENT$'; then
     aligned=1
     technical=(--include-technical)
     ((skip_technical == 0)) || technical=()
-    mkdir "$scratch/tmp"
-    # shellcheck disable=SC2016 # fasterq-dump expands $ac, $si, $sn and $ri itself.
-    fasterq-dump ${technical[@]+"${technical[@]}"} --split-spot -e "$slices" -t "$scratch/tmp" \
-        -o "$scratch/reads.fastq" --seq-defline '@$ac.$si $sn/$ri' --qual-defline '+' \
-        "$sra" > "$scratch/0.log" 2>&1 || {
+    retry_base=${SRA_SPLIT_RETRY_DELAY:-30}
+    converted=0
+    vfs_error=0
+    for try in 1 2 3; do
+        rm -rf "$scratch/tmp" "$scratch/reads.fastq"
+        mkdir "$scratch/tmp"
+        # shellcheck disable=SC2016 # fasterq-dump expands $ac, $si, $sn and $ri itself.
+        if fasterq-dump ${technical[@]+"${technical[@]}"} --split-spot -e "$slices" \
+            -t "$scratch/tmp" -o "$scratch/reads.fastq" \
+            --seq-defline '@$ac.$si $sn/$ri' --qual-defline '+' \
+            "$sra" > "$scratch/0.log" 2>&1; then
+            converted=1
+            break
+        fi
+        # Aligned .sra files fetch RefSeq chromosomes over HTTP via NCBI's VFS resolver; retry
+        # transient server errors (e.g. HTTP 500) before signalling fallback (exit 2).
+        if grep -qE "rcVFS|virtual file system module|rcNetwork|network system module|can't open .* as a RefSeq" \
+            "$scratch/0.log"; then
+            vfs_error=1
+            printf 'sra-split: fasterq-dump remote reference lookup failed on %s (try %d/3):\n' \
+                "$sra" "$try" >&2
+            grep -m 5 -E 'err:|warn:' "$scratch/0.log" >&2 || tail -n 5 "$scratch/0.log" >&2
+            if ((try < 3)); then
+                sleep $((retry_base * try))
+                continue
+            fi
+            break
+        fi
         printf 'sra-split: fasterq-dump failed on %s:\n' "$sra" >&2
-        tail -n 5 "$scratch/0.log" >&2
+        grep -m 5 -E 'err:|warn:' "$scratch/0.log" >&2 || tail -n 5 "$scratch/0.log" >&2
         exit 1
-    }
+    done
+    if ((converted == 0)); then
+        ((vfs_error == 1)) && exit 2
+        exit 1
+    fi
     rm -r "$scratch/tmp"
     # fasterq-dump's own count, "spots read : N".
     read_spots=$(awk '/^spots read/ {gsub(/,/, ""); n = $NF} END {print n + 0}' "$scratch/0.log")
