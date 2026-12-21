@@ -137,9 +137,10 @@ def is_complete_output(
     if workflow == "atac-seq":
         return (entity_dir / "qc" / f"{entity_id}.atac_qc_mqc.tsv").is_file()
     if workflow == "rna-seq":
-        return (entity_dir / "qc" / f"{entity_id}.rna_qc_mqc.tsv").is_file() and any(
-            entity_dir.glob("*.bw")
-        )
+        return (
+            (entity_dir / "qc" / f"{entity_id}.rna_qc_mqc.tsv").is_file()
+            and any(entity_dir.glob("*.bw"))
+        ) or any(entity_dir.glob("*.failure-reason.txt"))
     if workflow == "tss-seq":
         return (entity_dir / "qc" / f"{entity_id}.tss_qc_mqc.tsv").is_file()
     if workflow in {"scatac-seq", "scatac-reads"}:

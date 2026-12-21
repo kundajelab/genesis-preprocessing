@@ -12,7 +12,7 @@ def checkedMates(meta, mates) {
 
 // A sample's published record of a failed download (DOWNLOAD_URLS): its failure reason, and the
 // log of every failed try. Only a failed download publishes the log, so it marks one; the reason's
-// name, SAMPLE.failure-reason.txt, is shared with later steps' failures (CALL_PEAKS).
+// name, SAMPLE.failure-reason.txt, is shared with later steps' failures (CALL_PEAKS, RNA_ALIGN).
 def downloadFailureFiles(meta) {
     def folder = "${params.publish_base}/output/${meta.species}/${meta.id}"
     [log: file("${folder}/${meta.id}.download-errors.log"),

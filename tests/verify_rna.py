@@ -22,6 +22,7 @@ from pathlib import Path
 from verify_pipeline import (
     INDEX_SUFFIXES,
     executor_limits,
+    failed_task_errors,
     in_parallel,
     launch_folder,
     reference_record,
@@ -578,6 +579,160 @@ def check_star_rebuild(work: Path, sheet: Path, *, docker: bool) -> None:
         assert after == before
 
 
+FAKE_STAR = """#!{python}
+import sys
+from pathlib import Path
+args = sys.argv[1:]
+mode = Path(args[args.index("--readFilesIn") + 1]).read_text().strip()
+prefix = args[args.index("--outFileNamePrefix") + 1]
+Path(f"{{prefix}}Log.out").write_text("STAR log\\n")
+Path("star.tmp").mkdir(exist_ok=True)
+if mode == "ok":
+    Path(f"{{prefix}}Aligned.out.bam").write_text("bam\\n")
+    Path(f"{{prefix}}Log.final.out").write_text("Number of input reads |\\t10\\n")
+    Path(f"{{prefix}}SJ.out.tab").write_text("chr1\\t1\\t2\\t1\\t1\\t1\\t1\\t0\\t10\\n")
+    sys.exit(0)
+if mode == "too_long":
+    Path(f"{{prefix}}Aligned.out.bam").write_text("")
+    print(
+        "EXITING because of FATAL ERROR in reads input: "
+        "Lread of the pair = 677   while DEF_readSeqLengthMax=650\\n"
+        "Read Name=@SRR9961193.359053\\n"
+        "SOLUTION: increase DEF_readSeqLengthMax in IncludeDefine.h and re-compile STAR",
+        file=sys.stderr,
+    )
+    sys.exit(104)
+if mode == "too_long_se":
+    Path(f"{{prefix}}Aligned.out.bam").write_text("")
+    print(
+        "EXITING because of FATAL ERROR in reads input: read sequence length = 700\\n"
+        "Read Name=@SRR9961194.1\\n"
+        "SOLUTION: increase DEF_readSeqLengthMax in IncludeDefine.h and re-compile STAR",
+        file=sys.stderr,
+    )
+    sys.exit(104)
+print("STAR stand-in: unexpected failure", file=sys.stderr)
+sys.exit(104)
+"""
+
+FAKE_SAMTOOLS = """#!{python}
+import sys
+from pathlib import Path
+args = sys.argv[1:]
+if args[0] == "sort":
+    output = Path(args[args.index("-o") + 1])
+    output.write_bytes(Path(args[-1]).read_bytes())
+elif args[0] == "index":
+    Path(f"{{args[1]}}.bai").write_text("bai\\n")
+else:
+    sys.exit(1)
+"""
+
+
+def check_star_read_length_failure(work: Path) -> None:
+    """STAR DEF_readSeqLengthMax skips downstream with failure-reason.txt; other errors stop."""
+    base = work / "star-align"
+    tools = base / "tools"
+    tools.mkdir(parents=True)
+    for name, body in (("STAR", FAKE_STAR), ("samtools", FAKE_SAMTOOLS)):
+        path = tools / name
+        path.write_text(body.format(python=sys.executable))
+        path.chmod(0o755)
+    index = base / "index.star"
+    index.mkdir()
+
+    def run_align_harness(folder: Path, samples: dict[str, str]) -> int:
+        folder.mkdir()
+        rows = ["sample_id\tread1"]
+        for sample_id, mode in samples.items():
+            reads = folder / f"{sample_id}.read1.fastq.gz"
+            reads.write_text(mode + "\n")
+            rows.append(f"{sample_id}\t{reads}")
+        sheet = folder / "samples.tsv"
+        sheet.write_text("\n".join(rows) + "\n")
+        limits = folder / "limits.config"
+        limits.write_text(executor_limits(docker=False))
+        command = [
+            "nextflow",
+            "-log",
+            str(folder / "nextflow.log"),
+            "run",
+            str(ROOT / "tests/rna_align_harness.nf"),
+            "-c",
+            str(ROOT / "conf/rna-seq.config"),
+            "-profile",
+            "local,test",
+            "-c",
+            str(limits),
+            "--input",
+            str(sheet),
+            "--index_dir",
+            str(index),
+            "--run_dir",
+            str(folder / "published"),
+            "-work-dir",
+            str(folder / "work"),
+            "-ansi-log",
+            "false",
+        ]
+        environment = {
+            **os.environ,
+            "PATH": ":".join([str(tools), str(Path(sys.executable).parent), os.environ["PATH"]]),
+            "NXF_OFFLINE": "true",
+            "NXF_DISABLE_CHECK_LATEST": "true",
+        }
+        return run_logged(
+            command,
+            cwd=folder,
+            env=environment,
+            log=folder / "output.log",
+            timeout=300,
+            expect_failure=True,
+        ).returncode
+
+    # A sample over DEF_readSeqLengthMax emits only failure-reason.txt; the healthy sample aligns.
+    skip_folder = base / "skip"
+    assert (
+        run_align_harness(
+            skip_folder, {"good": "ok", "long_reads": "too_long", "long_se": "too_long_se"}
+        )
+        == 0
+    )
+    assert (skip_folder / "published/aligned.txt").read_text().split() == ["good"]
+    assert (skip_folder / "published/failures.txt").read_text().split() == [
+        "long_reads",
+        "long_se",
+    ]
+    output = skip_folder / "published/output/Plant"
+    assert sorted(path.name for path in (output / "good/qc").iterdir()) == [
+        "good.star.Log.final.out",
+        "good.star.SJ.out.tab",
+    ]
+    assert [
+        path.relative_to(output / "long_reads").as_posix()
+        for path in sorted((output / "long_reads").rglob("*"))
+        if path.is_file()
+    ] == ["long_reads.failure-reason.txt"]
+    assert (output / "long_reads/long_reads.failure-reason.txt").read_text() == (
+        "STAR alignment failed: Lread of the pair = 677 while DEF_readSeqLengthMax=650\n"
+    )
+    assert (output / "long_se/long_se.failure-reason.txt").read_text() == (
+        "STAR alignment failed: read sequence length = 700\n"
+    )
+    (failed_task,) = [
+        path.parent for path in (skip_folder / "work").glob("*/*/long_reads.failure-reason.txt")
+    ]
+    assert not list(failed_task.glob("star.*")), list(failed_task.iterdir())
+    errors = (failed_task / ".command.err").read_text()
+    assert "WARNING: long_reads: skipped alignment:" in errors, errors
+
+    # Any other STAR error (even exit 104) stops the run and publishes no failure reason.
+    crash_folder = base / "crash"
+    assert run_align_harness(crash_folder, {"broken": "crash"}) != 0
+    assert "STAR stand-in: unexpected failure" in failed_task_errors(crash_folder / "work")
+    assert not list(crash_folder.glob("published/**/*.failure-reason.txt"))
+
+
 def check_failures(work: Path, sheet: Path) -> None:
     """A rejected sheet stops before any task."""
     with sheet.open() as stream:
@@ -653,6 +808,7 @@ def main() -> None:
             ]
             if not docker:
                 phases.append(functools.partial(check_failures, work, sheet))
+                phases.append(functools.partial(check_star_read_length_failure, work))
             in_parallel(phases)
         label = "Real-tool (docker) RNA-seq" if docker else "RNA-seq Nextflow regression"
         print(f"{label} validation passed.", flush=True)

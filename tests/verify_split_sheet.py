@@ -348,6 +348,24 @@ def check_skip_existing_outputs(work: Path) -> None:
     reuse = split(gap_sheet1, gap_chunks, 1, output_dir=gap_out, workflow="atac-seq")
     assert reuse.returncode == 0 and reuse.stdout == "2\n", reuse
 
+    # RNA-seq alignment failure (failure-reason.txt without download-errors.log) is skipped,
+    # whereas a download failure (with download-errors.log) is kept to retry.
+    rna_out = work / "out_rna_failures"
+    for sample_id, files in [
+        ("r_align_fail", ["r_align_fail.failure-reason.txt"]),
+        ("r_dl_fail", ["r_dl_fail.failure-reason.txt", "r_dl_fail.download-errors.log"]),
+    ]:
+        base = rna_out / "output" / "Zea_mays" / sample_id
+        base.mkdir(parents=True, exist_ok=True)
+        for name in files:
+            (base / name).write_text("failed\n")
+    rna_sheet = work / "rna_failures.tsv"
+    rna_sheet.write_text("sample_id\tspecies\nr_align_fail\tZea_mays\nr_dl_fail\tZea_mays\n")
+    rna_chunks = work / "chunks_rna_failures"
+    rna_res = split(rna_sheet, rna_chunks, 10, output_dir=rna_out, workflow="rna-seq")
+    assert rna_res.returncode == 0 and rna_res.stdout == "1\n", rna_res
+    assert (rna_chunks / "part-0001.tsv").read_text() == "sample_id\tspecies\nr_dl_fail\tZea_mays\n"
+
 
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="genesis-split-") as temporary:

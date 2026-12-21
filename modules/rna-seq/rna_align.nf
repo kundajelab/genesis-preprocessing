@@ -1,6 +1,10 @@
 include { dotenv } from 'plugin/nf-dotenv'
 include { oomMemoryOf ; retryTimeOf ; retryErrorStrategy } from '../common/retry'
 
+// Align an RNA-seq library with STAR and sort/index its BAM. A sample STAR rejects because a read
+// or pair exceeds its compile-time DEF_readSeqLengthMax limit cannot be aligned by this image: the
+// task still succeeds, publishing only SAMPLE.failure-reason.txt with STAR's message, and nothing
+// downstream (RNA_COUNTS, RNA_TRACKS, RNA_QC) runs for it. Any other STAR failure stops the run.
 process RNA_ALIGN {
     cpus 8
     // The loaded index is ~10 bytes per reference base. samtools sorts after STAR exits, so it
@@ -18,13 +22,16 @@ process RNA_ALIGN {
     tag "${meta.id}"
     publishDir { "${params.publish_base}/output/${meta.species}/${meta.id}/qc" }, mode: 'copy',
         pattern: '*.star.*'
+    publishDir { "${params.publish_base}/output/${meta.species}/${meta.id}" }, mode: 'copy',
+        pattern: '*.failure-reason.txt'
     input:
     // reads is one FASTQ for single-end libraries and both mates for paired-end ones.
     tuple val(meta), path(reads), path(index)
     output:
-    tuple val(meta), path("${meta.id}.bam"), path("${meta.id}.bam.bai"), emit: bam
-    tuple val(meta), path("${meta.id}.star.Log.final.out"), emit: log
-    tuple val(meta), path("${meta.id}.star.SJ.out.tab"), emit: junctions
+    tuple val(meta), path("${meta.id}.bam"), path("${meta.id}.bam.bai"), optional: true, emit: bam
+    tuple val(meta), path("${meta.id}.star.Log.final.out"), optional: true, emit: log
+    tuple val(meta), path("${meta.id}.star.SJ.out.tab"), optional: true, emit: junctions
+    tuple val(meta), path("${meta.id}.failure-reason.txt"), optional: true, emit: failure
     script:
     def files = [reads].flatten().toSorted { read -> read.name }
     // Per sorting thread, leaving a quarter of the task's memory for samtools itself.
@@ -33,19 +40,42 @@ process RNA_ALIGN {
     // mates can hold such an intron plus the unread middle of the insert, up to 1 kb.
     // Up to 20 loci per read, as ENCODE does; gene counts later keep only unique alignments.
     """
+    status=0
     STAR --runThreadN ${task.cpus} --genomeDir '${index}' --readFilesCommand gunzip -c \\
         --readFilesIn ${files.collect { read -> "'${read}'" }.join(' ')} \\
         --alignIntronMax ${meta.max_intron} --alignMatesGapMax ${meta.max_intron + 1000} \\
         --outFilterMultimapNmax 20 --outSAMattributes NH HI AS nM \\
         --outSAMattrRGline 'ID:${meta.id}' 'SM:${meta.id}' 'PL:ILLUMINA' \\
-        --outSAMtype BAM Unsorted --outFileNamePrefix star. --outTmpDir star.tmp
-    samtools sort -@ ${task.cpus} -m ${sortMemory}M -T sort.tmp -o '${meta.id}.bam' \\
-        star.Aligned.out.bam
-    rm star.Aligned.out.bam
-    samtools index '${meta.id}.bam'
-    # MultiQC recognises the STAR log by its name.
-    mv star.Log.final.out '${meta.id}.star.Log.final.out'
-    mv star.SJ.out.tab '${meta.id}.star.SJ.out.tab'
+        --outSAMtype BAM Unsorted --outFileNamePrefix star. --outTmpDir star.tmp \\
+        2> star.err || status=\$?
+    cat star.err >&2
+    if (( status != 0 )); then
+        # STAR exits 104 when a read or read pair exceeds its compile-time DEF_readSeqLengthMax
+        # (paired-end prints both phrases on one line; single-end can split them across lines):
+        #   EXITING because of FATAL ERROR in reads input: Lread of the pair = 677   while DEF_readSeqLengthMax=650
+        grep -q 'FATAL ERROR in reads input' star.err &&
+            grep -q 'DEF_readSeqLengthMax' star.err || exit "\$status"
+        reason=\$(awk '/FATAL ERROR in reads input:/ {
+            sub(/.*FATAL ERROR in reads input: */, "")
+            gsub(/[[:space:]]+/, " ")
+            sub(/ \$/, "")
+            print
+            exit
+        }' star.err)
+        reason="\${reason:-read length exceeds DEF_readSeqLengthMax}"
+        rm -rf star.*
+        printf 'STAR alignment failed: %s\\n' "\$reason" > '${meta.id}.failure-reason.txt'
+        printf 'WARNING: ${meta.id}: skipped alignment: %s\\n' "\$reason" >&2
+    else
+        rm -f star.err
+        samtools sort -@ ${task.cpus} -m ${sortMemory}M -T sort.tmp -o '${meta.id}.bam' \\
+            star.Aligned.out.bam
+        rm star.Aligned.out.bam
+        samtools index '${meta.id}.bam'
+        # MultiQC recognises the STAR log by its name.
+        mv star.Log.final.out '${meta.id}.star.Log.final.out'
+        mv star.SJ.out.tab '${meta.id}.star.SJ.out.tab'
+    fi
     """
     stub:
     """
