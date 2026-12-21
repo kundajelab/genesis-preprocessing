@@ -90,7 +90,9 @@ see [Chunks on several nodes](#chunks-on-several-nodes).
 - **Resources.** Tasks share the node's CPUs and memory, less 4 CPUs and 8% of the memory for
   Nextflow, podman-hpc and files in `/tmp`, which is held in memory on Perlmutter's compute
   nodes. Downloads from URLs run 16 at a time rather than 8.
-- **Walltime and preemption.** A job lasts at most 48 hours. Five minutes before the walltime,
+- **Walltime and preemption.** A whole-node job defaults to 12 hours (`-T` overrides it, up to
+  48 hours on Perlmutter `regular`; shorter walltimes backfill much faster). Five minutes before
+  the walltime,
   Nextflow is told to stop and kills its tasks, and the job submits itself again to resume the
   run once it ends, up to `--resubmit N` times (1 by default). A preempted job (`-Q preempt`)
   gets a minute's notice: it submits itself again at once, however many times it is preempted,

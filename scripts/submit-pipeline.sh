@@ -3,8 +3,9 @@ set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 # The Nextflow manager mostly waits on Slurm, so it needs a long walltime rather than many CPUs.
+# Whole-node jobs (-N) default to 12 hours instead of 48 for faster backfill, chaining via resubmit.
 manager_queue=""
-time_limit="2-00:00:00"
+time_limit=""
 cpus=2
 memory="8G"
 log_dir="$HOME/logs/genesis"
@@ -38,7 +39,7 @@ ARGS:
         Nextflow): the QOS with nersc (default shared, at most 48 hours; workflow, for runs of up
         to 90 days, needs NERSC's approval and may require scrontab instead of sbatch), the
         partition with sherlock (default normal) or slurm (default regular).
-    -T|--time: Walltime of the manager job. Default: $time_limit
+    -T|--time: Walltime of the manager job. Default: 12:00:00 with -N, else 2-00:00:00
     -C|--cpus: CPUs for the manager job. Default: $cpus
     -M|--mem: Memory for the manager job; Nextflow gets 3/4 of it. Default: $memory
     -L|--log-dir: Folder for the manager's log. Default: $log_dir
@@ -157,6 +158,13 @@ simultaneous=$((10#$simultaneous))
 if $simultaneous_given && ! $node; then
     printf 'Chunks run at once only on whole nodes: --simultaneous-chunks needs -N.\n' >&2
     exit 2
+fi
+if [[ -z $time_limit ]]; then
+    if $node; then
+        time_limit="12:00:00"
+    else
+        time_limit="2-00:00:00"
+    fi
 fi
 
 # Read the profile and sample sheet from run-pipeline.sh's arguments, without changing them.

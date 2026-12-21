@@ -874,15 +874,23 @@ exit "${EXIT:-0}"
     assert f"Deleted the work folder {run_folder}/work" in log.read_text(), log.read_text()
 
     # A whole node (-N): the node profile added to the run's, other arguments unchanged, regular
-    # unless -Q says otherwise, and more warning before the walltime; no CPU or memory request.
+    # unless -Q says otherwise, 12-hour default walltime for faster backfill, and more warning
+    # before the walltime; no CPU or memory request.
     result = submit(nersc, "-N", *run)
     assert result.returncode == 0 and "a whole node" in result.stdout, result
     for option in [
         "--qos=regular", "--constraint=cpu", "--nodes=1", "--exclusive", "--no-requeue",
-        "--signal=B:TERM@300",
+        "--time=12:00:00", "--signal=B:TERM@300",
     ]:  # fmt: skip
         assert option in options(), (option, options())
     assert not any(option.startswith(("--cpus-per-task", "--mem")) for option in options())
+    # Explicit -T overrides the 12-hour whole-node default; non-node jobs keep the 48-hour default.
+    assert submit(nersc, "-N", "-T", "24:00:00", *run).returncode == 0
+    assert "--time=24:00:00" in options(), options()
+    assert submit(nersc, *run).returncode == 0
+    assert "--time=2-00:00:00" in options(), options()
+    # Re-run default -N so script/options below reflect the default whole-node job.
+    assert submit(nersc, "-N", *run).returncode == 0
     # Without the backslashes that %q may put before commas.
     text = script.read_text().replace("\\", "")
     assert "-p nersc,test,node" in text and "-Xmx8g" in text, text
@@ -1095,7 +1103,8 @@ def check_submit_workers(work: Path) -> None:
         label = f"{name}-w{number:02d}"
         for option in [
             f"--job-name={label}", f"--comment={label}", f"--output={logs}/{label}-%j.out",
-            "--qos=regular", "--nodes=1", "--exclusive", "--no-requeue", "--signal=B:TERM@300",
+            "--qos=regular", "--nodes=1", "--exclusive", "--no-requeue", "--time=12:00:00",
+            "--signal=B:TERM@300",
         ]:  # fmt: skip
             assert option in options, (option, options)
         text = script.replace("\\", "")
