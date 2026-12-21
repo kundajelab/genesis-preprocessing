@@ -84,17 +84,33 @@ uv run --frozen --project "$root/genesis_tools" ty check --project "$root/genesi
 uv run --frozen --project "$root/genesis_tools" ty check --project "$root/genesis_tools" \
     --extra-search-path "$root/tests" "$root/tests"
 
-# The tests run Nextflow offline, so first install the plugins nextflow.config pins.
-plugins=$(grep -o "id '[^']*'" "$root/nextflow.config" | cut -d "'" -f 2 | paste -s -d , -)
-nextflow -q plugin install "$plugins"
+# The tests run Nextflow offline, so ensure the plugins nextflow.config pins are installed.
+plugins_dir=${NXF_PLUGINS_DIR:-${NXF_HOME:-$HOME/.nextflow}/plugins}
+missing_plugins=()
+while IFS= read -r plugin; do
+    [[ -n $plugin ]] || continue
+    if [[ ! -d $plugins_dir/${plugin//@/-} ]]; then
+        missing_plugins+=("$plugin")
+    fi
+done < <(grep -o "id '[^']*'" "$root/nextflow.config" | cut -d "'" -f 2)
+if ((${#missing_plugins[@]} > 0)); then
+    plugins=$(
+        IFS=,
+        printf '%s' "${missing_plugins[*]}"
+    )
+    nextflow -q plugin install "$plugins"
+fi
 
-# Slowest first, so the pipeline regressions start before the quick checks.
+# Slowest first, so the heaviest suites start immediately instead of trailing at the end.
 tests=()
 if ! $fast; then
-    tests+=(verify_pipeline verify_rna verify_atac verify_scatac verify_scatac_reads verify_tss)
+    tests+=(verify_scatac_reads verify_pipeline verify_download verify_tss verify_atac
+        verify_rna verify_scatac verify_nextflow_style verify_deployment)
+else
+    tests+=(verify_download verify_nextflow_style verify_deployment)
 fi
-tests+=(verify_deployment verify_download verify_call_peaks verify_nextflow_style verify_build_tags
-    verify_multiqc verify_metro verify_readme)
+tests+=(verify_call_peaks verify_build_tags verify_multiqc verify_metro
+    verify_readme)
 
 # Each test writes to its own log, printed in full if it fails.
 logs=$(mktemp -d)
