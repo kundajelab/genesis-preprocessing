@@ -312,6 +312,10 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
         pass
 
 
+class _HighBacklogHTTPServer(http.server.ThreadingHTTPServer):
+    request_queue_size = 64
+
+
 @contextmanager
 def serve(folder: Path, *, docker: bool) -> Iterator[str]:
     """Serve fixture reads over HTTP; yield the base URL that tasks should use."""
@@ -319,7 +323,7 @@ def serve(folder: Path, *, docker: bool) -> Iterator[str]:
     # to the bridge gateway, so the server must listen beyond loopback there.
     host = "0.0.0.0" if docker and sys.platform.startswith("linux") else "127.0.0.1"
     handler = functools.partial(QuietHandler, directory=str(folder))
-    server = http.server.ThreadingHTTPServer((host, 0), handler)
+    server = _HighBacklogHTTPServer((host, 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
