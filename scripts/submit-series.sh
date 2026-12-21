@@ -10,9 +10,10 @@ function usage {
     cat << EOF
 Usage: $0 [ARGS] SERIES.tsv [SUBMIT_ARGS]
 
-Queue a series of pipeline runs that Slurm runs one at a time, in the order listed: each is
-submitted with scripts/submit-pipeline.sh --serial GROUP, and starts once the run before it
-ends, whether that run succeeded, failed or was cancelled. Returns once all are queued.
+Queue a series of pipeline runs on Slurm, in the order listed: each is submitted with
+scripts/submit-pipeline.sh --serial GROUP. Without -N, runs execute one at a time; with -N, up to
+--simultaneous-chunks whole-node jobs (10 by default) run at once across the series, balancing
+workers and single-chunk runs across the group's lanes. Returns once all are queued.
 
 SERIES.tsv has one run per line, a workflow and a sample sheet separated by a tab:
     workflow<TAB>sample_sheet
@@ -247,7 +248,9 @@ function record_manifest {
     mv -- "$tmp" "$manifest"
 }
 
-# Record any runs submitted so far if interrupted before the loop finishes.
+# Track lanes assigned within this invocation so rapid submissions spread across all -N lanes even
+# before squeue reflects them (cleaned up on exit). Record any runs submitted so far on interrupt.
+serial_lanes_file=""
 submitted_runs=0
 manifest_recorded=false
 function cleanup_series {
@@ -255,12 +258,17 @@ function cleanup_series {
         record_manifest "$submitted_runs" || true
         manifest_recorded=true
     fi
+    if [[ -n $serial_lanes_file ]]; then
+        rm -f -- "$serial_lanes_file"
+    fi
 }
 if ! "$dry_run"; then
+    serial_lanes_file=$(mktemp "${TMPDIR:-/tmp}/genesis-series-lanes.XXXXXX")
     trap cleanup_series EXIT
+    export GENESIS_SERIAL_LANES_FILE=$serial_lanes_file
 fi
 
-# Queue in order: the group's jobs start in priority order, which follows submission order.
+# Queue in order: within each lane, jobs start in priority order, which follows submission order.
 for i in "${!sheets[@]}"; do
     command=("$script_dir/submit-pipeline.sh" -S "$group" ${submit_args[@]+"${submit_args[@]}"}
         --workflow "${workflows[i]}" "${sheets[i]}")

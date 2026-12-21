@@ -218,6 +218,11 @@ fi
 if [[ -z $run_name ]]; then
     run_name="$(basename -- "$(dirname -- "$sheet")")/$(basename -- "$sheet" .tsv)"
 fi
+# Whole-node runs in a serial group share one download-lock folder across all active lanes.
+if [[ -n ${GENESIS_SERIAL_GROUP:-} && ,$profile, == *,node,* ]]; then
+    export GENESIS_DOWNLOAD_LOCK_DIR="${GENESIS_DOWNLOAD_LOCK_DIR:-$workspace/.series-download-locks/$GENESIS_SERIAL_GROUP}"
+    mkdir -p -- "$GENESIS_DOWNLOAD_LOCK_DIR"
+fi
 
 if [[ ,$profile, == *,nersc,* ]]; then
     # Pull the pinned images here, on the login node, unless scripts/submit-pipeline.sh already
@@ -291,6 +296,93 @@ function pause {
     wait "$sleeper" || kill "$sleeper" 2> /dev/null || true
 }
 
+# Cross-run lock in $references/.genesis-ref-build.lock so concurrent whole-node runs in a series
+# do not race to build and publish shared reference indexes (e.g. bwa-mem2, chrom.sizes). Uses the
+# same atomic gN symlink generations as chunk claims, with liveness checks by Slurm job ID or PID.
+ref_lock_poll_seconds=${GENESIS_REF_LOCK_POLL_SECONDS:-15}
+ref_lock_dir="$references/.genesis-ref-build.lock"
+if [[ -n ${GENESIS_SLURM_JOB_ID:-} ]]; then
+    ref_lock_owner="slurm:$GENESIS_SLURM_JOB_ID"
+else
+    ref_lock_owner="pid:$$"
+fi
+ref_lock_gen=0
+
+function ref_lock_owner_alive {
+    local owner=$1
+    if [[ $owner == slurm:* ]]; then
+        local jid=${owner#slurm:} output status=0 state
+        if ! command -v squeue > /dev/null; then return 0; fi
+        output=$(squeue -h -j "$jid" -o '%T' 2>&1) || status=$?
+        if ((status != 0)); then
+            # Slurm exits non-zero with "Invalid job id" once a completed/cancelled job leaves
+            # the controller queue; treat other errors (e.g. transient slurmctld timeout) as alive.
+            [[ $output == *"Invalid job id"* ]] && return 1
+            return 0
+        fi
+        state=${output//[[:space:]]/}
+        case "$state" in
+            "" | COMPLETED | FAILED | CANCELLED* | TIMEOUT | NODE_FAIL | PREEMPTED | \
+                OUT_OF_MEMORY | BOOT_FAIL | DEADLINE | REVOKED | SPECIAL_EXIT)
+                return 1
+                ;;
+            *)
+                return 0
+                ;;
+        esac
+    elif [[ $owner == pid:* ]]; then
+        local owner_pid=${owner#pid:}
+        [[ $owner_pid =~ ^[0-9]+$ ]] && kill -0 "$owner_pid" 2> /dev/null
+        return $?
+    fi
+    return 1
+}
+
+# shellcheck disable=SC2218 # False positive: helpers above are defined before any call.
+function acquire_ref_lock {
+    mkdir -p -- "$ref_lock_dir" 2> /dev/null || return 0
+    [[ -w $ref_lock_dir ]] || return 0
+    local generation owner told="" next_link
+    while :; do
+        if $stopping; then return 143; fi
+        generation=$(newest_owner "$ref_lock_dir")
+        owner=$(owner_of "$ref_lock_dir" "$generation")
+        if [[ -z $owner || $owner == free || $owner == "$ref_lock_owner" ]] ||
+            ! ref_lock_owner_alive "$owner"; then
+            next_link="$ref_lock_dir/g$((generation + 1))"
+            if ln -sn -- "$ref_lock_owner" "$next_link" 2> /dev/null; then
+                ref_lock_gen=$((generation + 1))
+                return 0
+            fi
+            # If the link does not exist after ln failed, the filesystem is not writable (not an
+            # EEXIST race with another waiter); proceed without locking rather than spinning.
+            [[ -L $next_link || -e $next_link ]] || return 0
+            pause 1
+        else
+            if [[ $told != "$owner" ]]; then
+                printf 'Waiting for %s to finish building or checking references in %s.\n' \
+                    "$owner" "$references"
+                told=$owner
+            fi
+            pause "$ref_lock_poll_seconds"
+        fi
+    done
+}
+
+# shellcheck disable=SC2218 # False positive: helpers above are defined before any call.
+function release_ref_lock {
+    if ((ref_lock_gen > 0)); then
+        local generation owner
+        generation=$(newest_owner "$ref_lock_dir")
+        owner=$(owner_of "$ref_lock_dir" "$generation")
+        if [[ $owner == "$ref_lock_owner" ]]; then
+            ln -sn -- "free" "$ref_lock_dir/g$((generation + 1))" 2> /dev/null || true
+        fi
+        ref_lock_gen=0
+    fi
+}
+trap release_ref_lock EXIT
+
 # The maximum percentage of the user's block or inode quota in use on the workspace's file system,
 # from lfs quota: KBYTES QUOTA LIMIT ... FILES QUOTA LIMIT (a * marks one over). Nothing when unknown.
 function scratch_percent {
@@ -339,8 +431,16 @@ function prepare_references {
             take "$lock" "$generation"; then
             printf 'Worker %d builds or checks the references for every chunk: %s/references\n' \
                 "$worker" "$run_name"
+            acquire_ref_lock || return $?
+            if $stopping; then
+                release_ref_lock
+                return 143
+            fi
+            export GENESIS_REF_LOCK_HELD=1
             run_forwarding "$script_dir/run-pipeline.sh" "${chunk_options[@]}" \
                 -n "$run_name/references" -- "$sheet" "$@" --references_only true
+            unset GENESIS_REF_LOCK_HELD
+            release_ref_lock
             if ((status == 0)); then
                 touch -- "$chunks/references.done"
             elif $stopping; then
@@ -429,6 +529,9 @@ function run_worker {
     trap 'stopping=true' TERM INT
     local finished picked_status number scratch_waited=0
     prepare_references "$@" || exit $?
+    # References are already prepared for this whole run; chunk sub-runs must not run a nested
+    # .../part-NNNN/references pre-step.
+    export GENESIS_REF_LOCK_HELD=1
     while :; do
         if $stopping; then exit 143; fi
         picked_status=0
@@ -598,6 +701,27 @@ if ((chunk_size > 0)) && [[ -e $chunks/plan.tsv ]]; then
     if [[ -n $worker ]]; then
         run_worker "$@"
     fi
+    # In a whole-node serial group, check/build references once under the shared lock before chunks
+    # rather than per part-NNNN (whose run_name would also fail schema validation).
+    if [[ -n ${GENESIS_SERIAL_GROUP:-} && ,$profile, == *,node,* && -z ${GENESIS_REF_LOCK_HELD:-} ]]; then
+        trap 'stopping=true' TERM INT
+        acquire_ref_lock || exit $?
+        if $stopping; then
+            release_ref_lock
+            exit 143
+        fi
+        export GENESIS_REF_LOCK_HELD=1
+        run_forwarding "$script_dir/run-pipeline.sh" "${chunk_options[@]}" \
+            -n "$run_name/references" -- "$sheet" "$@" --references_only true
+        release_ref_lock
+        trap - TERM INT
+        if ((status != 0)); then
+            exit "$status"
+        fi
+        if $stopping; then
+            exit 143
+        fi
+    fi
     # One after another, in order.
     number=0
     for part in "$chunks"/part-*.tsv; do
@@ -629,6 +753,42 @@ if ((chunk_size > 0)) && [[ -e $chunks/plan.tsv ]]; then
     done
     printf 'All %d chunks of %s are done.\n' "$count" "$run_name"
     exit 0
+fi
+
+# Whole-node runs in a serial group can overlap with other runs sharing $references; serialize the
+# brief --references_only check/build across runs before starting this single-chunk run.
+if [[ -n ${GENESIS_SERIAL_GROUP:-} && ,$profile, == *,node,* && -z ${GENESIS_REF_LOCK_HELD:-} ]]; then
+    has_ref_only=false
+    for arg in "$@"; do
+        if [[ $arg == --references_only ]]; then
+            has_ref_only=true
+            break
+        fi
+    done
+    if ! $has_ref_only; then
+        trap 'stopping=true' TERM INT
+        acquire_ref_lock || exit $?
+        if $stopping; then
+            release_ref_lock
+            exit 143
+        fi
+        ref_options=(-p "$profile" -w "$workspace" -R "$references" --workflow "$workflow"
+            --chunk-size 0)
+        if [[ -n $persist_dir ]]; then ref_options+=(-P "$persist_dir"); fi
+        if ! $clean_work; then ref_options+=(--no-clean-work); fi
+        export GENESIS_REF_LOCK_HELD=1
+        run_forwarding "$script_dir/run-pipeline.sh" "${ref_options[@]}" \
+            -n "$run_name/references" -- "$sheet" "$@" --references_only true
+        unset GENESIS_REF_LOCK_HELD
+        release_ref_lock
+        trap - TERM INT
+        if ((status != 0)); then
+            exit "$status"
+        fi
+        if $stopping; then
+            exit 143
+        fi
+    fi
 fi
 
 mkdir -p -- "$run_folder"

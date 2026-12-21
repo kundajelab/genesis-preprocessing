@@ -1147,8 +1147,8 @@ def check_submit_workers(work: Path) -> None:
     for n in range(1, 6):
         (chunks / f"part-000{n}.done").unlink()
     (chunks / "references.done").unlink()
-    # In a serial group, worker K joins the group's queue for worker K; if an earlier run in the
-    # group had fewer workers (e.g. only w01), extra workers also wait on that earlier job.
+    # In a whole-node serial group, jobs share --simultaneous-chunks lanes and pick the
+    # least-loaded lanes (so idle lanes start immediately instead of blocking behind busy ones).
     result = submit(
         "-N",
         "-S",
@@ -1161,14 +1161,13 @@ def check_submit_workers(work: Path) -> None:
     )
     assert result.returncode == 0 and "Submitted 2 of 2 workers" in result.stdout, result
     (opts1, script1), (opts2, script2) = submitted()
-    assert "--job-name=genesis-serial-grp-w01" in opts1 and "--dependency=singleton" in opts1
-    assert not any("afterany:99" in o for o in opts1), opts1
-    assert "--job-name=genesis-serial-grp-w02" in opts2
-    assert "--dependency=singleton,afterany:99" in opts2, opts2
-    # Transient afterany:99 must not be baked into submit_again inside the job script.
-    assert "afterany:99" not in script2, script2
+    assert "--job-name=genesis-serial-grp-w02" in opts1 and "--dependency=singleton" in opts1
+    assert "--job-name=genesis-serial-grp-w01" in opts2 and "--dependency=singleton" in opts2
+    assert not any("afterany:99" in o for o in (*opts1, *opts2)), (opts1, opts2)
+    assert "GENESIS_SERIAL_GROUP=grp" in script1 and "GENESIS_SIMULTANEOUS_CHUNKS=2" in script1
+    assert "GENESIS_SLURM_JOB_ID=$job_id" in script1
     # A sheet in one chunk, or one simultaneous chunk, is one job, which is no worker; in a
-    # serial group of whole nodes, it is in the queue of the group's first workers.
+    # whole-node serial group, it takes the least-loaded lane in 1..simultaneous.
     for arguments in (
         ["-N", "-p", "nersc", "-R", str(work / "refs"), str(small)],
         ["-N", "--simultaneous-chunks", "1", *run, str(sheet)],
@@ -1183,8 +1182,29 @@ def check_submit_workers(work: Path) -> None:
         submit("-N", "-S", "grp", "-p", "nersc", "-R", str(work / "refs"), str(small)).returncode
         == 0
     )
-    ((options, _),) = submitted()
+    ((options, script),) = submitted()
     assert "--job-name=genesis-serial-grp-w01" in options, options
+    assert "GENESIS_SERIAL_GROUP=grp" in script and "GENESIS_SIMULTANEOUS_CHUNKS=10" in script
+    # With lane w01 already busy, a single-chunk -N -S job takes idle lane w02.
+    assert (
+        submit(
+            "-N",
+            "-S",
+            "grp",
+            "--simultaneous-chunks",
+            "2",
+            "-p",
+            "nersc",
+            "-R",
+            str(work / "refs"),
+            str(small),
+            SQUEUE="99|genesis-serial-grp-w01|prev-w01\\n",
+        ).returncode
+        == 0
+    )
+    ((options, script),) = submitted()
+    assert "--job-name=genesis-serial-grp-w02" in options, options
+    assert "GENESIS_SIMULTANEOUS_CHUNKS=2" in script, script
     for arguments, message in [
         (("--simultaneous-chunks", "2"), "needs -N"),
         (("-N", "--simultaneous-chunks", "0"), "number from 1"),
@@ -1395,6 +1415,239 @@ def check_submit_series(work: Path) -> None:
     assert "Submitting run 2 of 2 failed; runs 1 to 1 are queued" in result.stderr, result.stderr
     partial_manifest = (partial_logs / "series-my-series.tsv").read_text()
     assert "Zea_mays/rna" in partial_manifest and "tss sheet" not in partial_manifest
+
+    # With -N, submit-series spreads multi-chunk workers and single-chunk runs across all
+    # --simultaneous-chunks lanes so up to K nodes run concurrently across the series.
+    pixi_py = (
+        f"#!/bin/sh\n"
+        f'while [ $# -gt 0 ] && [ "$1" != python ]; do shift; done\n'
+        f'if [ "${{1:-}}" = python ]; then shift; exec "{sys.executable}" "$@"; fi\n'
+        f"exit 0\n"
+    )
+    nersc_env = host_environment(
+        work / "nersc-series-tools",
+        {"sbatch": sbatch, "pixi": pixi_py, "podman-hpc": TRUE, "sacctmgr": account("gen0035")},
+        "perlmutter",
+        CFS=str(work / "cfs"),
+        SCRATCH=str(work / "scratch"),
+    )
+    pool_dir = work / "pool-sheets"
+    pool_dir.mkdir()
+    (pool_dir / "two.tsv").write_text("sample_id\nS1\nS2\n")
+    (pool_dir / "three.tsv").write_text("sample_id\nS1\nS2\nS3\n")
+    (pool_dir / "one-a.tsv").write_text("sample_id\nS1\n")
+    (pool_dir / "one-b.tsv").write_text("sample_id\nS1\n")
+    pool_series = work / "pool.tsv"
+    pool_series.write_text(
+        "workflow\tsample_sheet\n"
+        f"rna-seq\t{pool_dir / 'two.tsv'}\n"
+        f"dap-seq\t{pool_dir / 'three.tsv'}\n"
+        f"atac-seq\t{pool_dir / 'one-a.tsv'}\n"
+        f"tss-seq\t{pool_dir / 'one-b.tsv'}\n"
+    )
+    for folder in (calls, scripts):
+        for path in folder.iterdir():
+            path.unlink()
+    pool_logs = work / "pool-logs"
+    pool_run = subprocess.run(
+        [
+            str(ROOT / "scripts/submit-series.sh"),
+            str(pool_series),
+            "-N",
+            "--simultaneous-chunks",
+            "4",
+            "-L",
+            str(pool_logs),
+            "--chunk-size",
+            "1",
+        ],
+        env=nersc_env,
+        cwd=work,
+        capture_output=True,
+        text=True,
+    )
+    assert pool_run.returncode == 0, pool_run
+    pool_jobs = submitted()
+    assert len(pool_jobs) == 7, pool_jobs
+    lanes = [
+        next(opt.split("=", 1)[1] for opt in opts if opt.startswith("--job-name="))
+        for opts, _ in pool_jobs
+    ]
+    assert lanes == [
+        "genesis-serial-pool-w01",
+        "genesis-serial-pool-w02",
+        "genesis-serial-pool-w03",
+        "genesis-serial-pool-w04",
+        "genesis-serial-pool-w01",
+        "genesis-serial-pool-w02",
+        "genesis-serial-pool-w03",
+    ], lanes
+    for opts, script in pool_jobs:
+        assert "--dependency=singleton" in opts, opts
+        assert not any("afterany:" in opt for opt in opts), opts
+        assert "GENESIS_SERIAL_GROUP=pool" in script, script
+        assert "GENESIS_SIMULTANEOUS_CHUNKS=4" in script, script
+
+
+def check_shared_ref_lock(work: Path) -> None:
+    """Whole-node serial runs serialize --references_only via $references/.genesis-ref-build.lock
+    and share one GENESIS_DOWNLOAD_LOCK_DIR per serial group."""
+    work.mkdir(parents=True)
+    refs = work / "refs"
+    workspace = work / "workspace"
+    events = work / "events"
+    events.mkdir()
+    sheet_a = work / "a.tsv"
+    sheet_b = work / "b.tsv"
+    sheet_a.write_text("sample_id\nA1\n")
+    sheet_b.write_text("sample_id\nB1\n")
+
+    # Stand-in pixi runs real python for split-sheet.py and records Nextflow runs.
+    pixi_standin = f"""#!/bin/bash
+set -euo pipefail
+args=("$@")
+for ((i = 0; i < ${{#args[@]}}; i++)); do
+    if [ "${{args[i]}}" = "python" ]; then
+        exec "{sys.executable}" "${{args[@]:i+1}}"
+    fi
+done
+ref_only=false
+run_name=""
+prev=""
+for arg in "$@"; do
+    if [ "$arg" = "--references_only" ]; then ref_only=true; fi
+    if [ "$prev" = "--run_name" ]; then run_name="$arg"; fi
+    prev="$arg"
+done
+printf '%s\\t%s\\n' "$run_name" "$ref_only" >> '{events}/runs.txt'
+printf '%s\\n' "${{GENESIS_DOWNLOAD_LOCK_DIR:-}}" >> '{events}/lockdirs.txt'
+if $ref_only; then
+    tag=$(printf '%s' "$run_name" | tr '/' '_')
+    touch "{events}/$tag.active"
+    active=("{events}"/*.active)
+    printf '%d\\n' "${{#active[@]}}" >> '{events}/ref_concurrency.txt'
+    sleep 0.25
+    rm -f "{events}/$tag.active"
+fi
+"""
+    env = host_environment(
+        work / "tools",
+        {"pixi": pixi_standin, "docker": TRUE},
+        GENESIS_SERIAL_GROUP="grp",
+        GENESIS_REF_LOCK_POLL_SECONDS="0.05",
+    )
+    # Plant a stale lock owned by a dead PID to verify takeover recovery.
+    stale_lock = refs / ".genesis-ref-build.lock"
+    stale_lock.mkdir(parents=True)
+    (stale_lock / "g1").symlink_to("pid:999999")
+
+    procs = [
+        subprocess.Popen(
+            [
+                str(ROOT / "scripts/run-pipeline.sh"),
+                "-p",
+                "local,docker,node",
+                "-w",
+                str(workspace),
+                "-R",
+                str(refs),
+                "--workflow",
+                "atac-seq",
+                str(sheet),
+            ],
+            env=env,
+            cwd=work,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for sheet in (sheet_a, sheet_b)
+    ]
+    for proc in procs:
+        out, err = proc.communicate(timeout=30)
+        assert proc.returncode == 0, (proc.returncode, out, err)
+
+    seen_concurrency = [
+        int(line) for line in (events / "ref_concurrency.txt").read_text().splitlines()
+    ]
+    assert len(seen_concurrency) == 2 and max(seen_concurrency) == 1, seen_concurrency
+    expected_lock_dir = str(workspace / ".series-download-locks/grp")
+    lock_dirs = set((events / "lockdirs.txt").read_text().splitlines())
+    assert lock_dirs == {expected_lock_dir}, lock_dirs
+    assert Path(expected_lock_dir).is_dir()
+
+    # A chunked worker in a whole-node serial group runs --references_only once for the whole run
+    # and never launches a nested .../part-NNNN/references pre-step.
+    (events / "runs.txt").unlink()
+    chunked = work / "chunked.tsv"
+    chunked.write_text("sample_id\nC1\nC2\n")
+    for extra in (["--split-only"], ["--worker", "1"]):
+        res = subprocess.run(
+            [
+                str(ROOT / "scripts/run-pipeline.sh"),
+                "-p",
+                "local,docker,node",
+                "-w",
+                str(workspace),
+                "-R",
+                str(refs),
+                "--workflow",
+                "atac-seq",
+                "--chunk-size",
+                "1",
+                *extra,
+                str(chunked),
+            ],
+            env=env,
+            cwd=work,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, (extra, res.stdout, res.stderr)
+    recorded = [tuple(line.split("\t")) for line in (events / "runs.txt").read_text().splitlines()]
+    assert recorded == [
+        (f"{work.name}/chunked/references", "true"),
+        (f"{work.name}/chunked/part-0001", "false"),
+        (f"{work.name}/chunked/part-0002", "false"),
+    ], recorded
+
+    # Stale slurm:<jid> lock where squeue exits 1 with "Invalid job id specified" is taken over.
+    stale_refs = work / "refs-slurm-stale"
+    slurm_lock = stale_refs / ".genesis-ref-build.lock"
+    slurm_lock.mkdir(parents=True)
+    (slurm_lock / "g1").symlink_to("slurm:999999")
+    squeue_invalid = (
+        "#!/bin/sh\necho 'slurm_load_jobs error: Invalid job id specified' >&2\nexit 1\n"
+    )
+    slurm_env = host_environment(
+        work / "tools-slurm-stale",
+        {"pixi": pixi_standin, "docker": TRUE, "squeue": squeue_invalid},
+        GENESIS_SERIAL_GROUP="grp",
+        GENESIS_REF_LOCK_POLL_SECONDS="0.05",
+    )
+    stale_res = subprocess.run(
+        [
+            str(ROOT / "scripts/run-pipeline.sh"),
+            "-p",
+            "local,docker,node",
+            "-w",
+            str(workspace),
+            "-R",
+            str(stale_refs),
+            "--workflow",
+            "atac-seq",
+            str(sheet_a),
+        ],
+        env=slurm_env,
+        cwd=work,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert stale_res.returncode == 0, (stale_res.stdout, stale_res.stderr)
+    assert (slurm_lock / "g2").is_symlink() and os.readlink(slurm_lock / "g3") == "free"
 
 
 def check_series_status(work: Path) -> None:
@@ -1983,6 +2236,7 @@ def main() -> None:
                     functools.partial(check_submit_workers, folder / "submit-workers"),
                     functools.partial(check_submit_series, folder / "series"),
                     functools.partial(check_series_status, folder / "series-status"),
+                    functools.partial(check_shared_ref_lock, folder / "ref-lock"),
                 ]
             )
         for profile, executor, runtime in [

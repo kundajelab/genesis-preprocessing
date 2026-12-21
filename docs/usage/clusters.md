@@ -207,10 +207,13 @@ Add runs to a group at any time, with another series or `submit-pipeline -S GROU
 one with `scancel`. A run stopped by its walltime resubmits itself into the group (see
 `--resubmit`), so it continues at the end of the line; otherwise submit it again.
 
-With `-N`, each worker K of a run (see [Chunks on several nodes](#chunks-on-several-nodes)) is
-named `genesis-serial-GROUP-wKK`, so worker K of the next run starts when worker K of this one
-ends, and each node moves on to the next run as soon as its worker is done. A run that is one
-job is worker 1.
+With `-N`, the group shares a pool of `--simultaneous-chunks` whole-node lanes (10 by default),
+named `genesis-serial-GROUP-w01` through `genesis-serial-GROUP-wKK`, each using Slurm's `singleton`
+dependency. Both multi-chunk workers and single-chunk runs are assigned to the least-loaded lanes,
+so up to `--simultaneous-chunks` nodes stay busy across the series rather than piling single-chunk
+runs onto lane 1. Concurrent whole-node runs in the group serialize reference index checks/builds
+through a shared lock in `REFERENCES` and share one download-concurrency pool. Pass
+`--simultaneous-chunks 1` to run strictly one whole node at a time.
 
 ## Perlmutter (NERSC)
 

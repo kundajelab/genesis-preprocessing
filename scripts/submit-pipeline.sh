@@ -68,9 +68,10 @@ ARGS:
         as up to this many worker jobs, each on a node of its own, that claim the chunks one at
         a time (run-pipeline.sh --worker): worker K is job NAME-wKK (Slurm comment too). The
         sheet is split here, before submitting. Submitting the run again resubmits the workers
-        with no job queued or running, and retries the chunks that failed. With -S, worker K
-        of each run is in the group's queue for worker K. 1 runs the chunks one after another
-        in one job. Default: $simultaneous
+        with no job queued or running, and retries the chunks that failed. With -S, the group
+        shares this many whole-node lanes (genesis-serial-GROUP-w01..wKK), assigning each job to
+        the least-loaded lane so up to this many nodes stay busy across the series. 1 runs one
+        node at a time. Default: $simultaneous
 EOF
 }
 
@@ -329,6 +330,8 @@ resubmits=\${GENESIS_RESUBMITS:-$resubmit}
 scratch_resubmits=\${GENESIS_SCRATCH_RESUBMITS:-3}
 worker_job=$worker_job
 export GENESIS_SIMULTANEOUS_CHUNKS=$simultaneous_env
+export GENESIS_SLURM_JOB_ID=\$job_id
+${serial:+export GENESIS_SERIAL_GROUP=$serial}
 # A worker (run-pipeline.sh --worker) lists here the chunks it finished in this job.
 progress=\$(mktemp "\${TMPDIR:-/tmp}/genesis-progress.XXXXXX")
 export GENESIS_PROGRESS_FILE=\$progress
@@ -440,6 +443,68 @@ EOF
 
 mkdir -p -- "$log_dir"
 
+# Pick $1 least-loaded lanes in 1..simultaneous for whole-node serial group $serial, combining
+# live squeue jobs with lanes recorded in GENESIS_SERIAL_LANES_FILE during a submit-series run.
+queued=""
+queued_loaded=false
+chosen_lanes=()
+function load_squeue {
+    if ! $queued_loaded; then
+        queued=$(squeue --me -h -o '%i|%j|%k' 2> /dev/null || true)
+        queued_loaded=true
+    fi
+}
+
+function pick_serial_lanes {
+    local count=$1
+    chosen_lanes=()
+    local lane_counts=()
+    local lane
+    for ((lane = 1; lane <= simultaneous; lane++)); do
+        lane_counts[lane]=0
+    done
+    local seen_ids=$'\n'
+    local qid qname _qcomment suffix
+    if [[ -n $queued ]]; then
+        while IFS='|' read -r qid qname _qcomment; do
+            [[ -n $qid ]] && seen_ids+="$qid"$'\n'
+            if [[ $qname == "genesis-serial-$serial"-w* ]]; then
+                suffix=${qname#"genesis-serial-$serial-w"}
+                if [[ $suffix =~ ^[0-9]+$ ]] && ((10#$suffix >= 1 && 10#$suffix <= simultaneous)); then
+                    lane=$((10#$suffix))
+                    lane_counts[lane]=$((lane_counts[lane] + 1))
+                fi
+            fi
+        done <<< "$queued"
+    fi
+    if [[ -n ${GENESIS_SERIAL_LANES_FILE:-} && -f $GENESIS_SERIAL_LANES_FILE ]]; then
+        while IFS='|' read -r qid qname; do
+            [[ -n $qid && $seen_ids == *$'\n'"$qid"$'\n'* ]] && continue
+            [[ -n $qid ]] && seen_ids+="$qid"$'\n'
+            if [[ $qname == "genesis-serial-$serial"-w* ]]; then
+                suffix=${qname#"genesis-serial-$serial-w"}
+                if [[ $suffix =~ ^[0-9]+$ ]] && ((10#$suffix >= 1 && 10#$suffix <= simultaneous)); then
+                    lane=$((10#$suffix))
+                    lane_counts[lane]=$((lane_counts[lane] + 1))
+                fi
+            fi
+        done < "$GENESIS_SERIAL_LANES_FILE"
+    fi
+    local pick best best_count
+    for ((pick = 0; pick < count; pick++)); do
+        best=1
+        best_count=${lane_counts[1]}
+        for ((lane = 2; lane <= simultaneous; lane++)); do
+            if ((lane_counts[lane] < best_count)); then
+                best=$lane
+                best_count=${lane_counts[lane]}
+            fi
+        done
+        chosen_lanes+=("$best")
+        lane_counts[best]=$((lane_counts[best] + 1))
+    done
+}
+
 # Several chunks at once: split the sheet here, then submit a worker job per remaining chunk, up
 # to --simultaneous-chunks, skipping workers already queued or running (by their Slurm comment).
 if $node && ((simultaneous > 1)); then
@@ -465,26 +530,22 @@ if $node && ((simultaneous > 1)); then
         fi
         needed=$((remaining > 0 ? remaining : 1))
         workers=$((needed < simultaneous ? needed : simultaneous))
-        simultaneous_env=$workers
-        queued=$(squeue --me -h -o '%i|%j|%k' 2> /dev/null || true)
+        if [[ -n $serial ]]; then
+            simultaneous_env=$simultaneous
+        else
+            simultaneous_env=$workers
+        fi
+        load_squeue
         queued_comments=""
-        group_ids=""
-        group_names=""
         active_workers=()
-        while IFS='|' read -r qid qname qcomment; do
-            if [[ -n $qcomment ]]; then
-                queued_comments+="$qcomment"$'\n'
-                if [[ $qcomment == "$job_name"-w* ]]; then
-                    suffix=${qcomment#"$job_name-w"}
-                    if [[ $suffix =~ ^[0-9]+$ ]]; then
-                        active_workers+=("$((10#$suffix))")
-                    fi
+        while IFS='|' read -r _qid _qname qcomment; do
+            [[ -n $qcomment ]] || continue
+            queued_comments+="$qcomment"$'\n'
+            if [[ $qcomment == "$job_name"-w* ]]; then
+                suffix=${qcomment#"$job_name-w"}
+                if [[ $suffix =~ ^[0-9]+$ ]]; then
+                    active_workers+=("$((10#$suffix))")
                 fi
-            fi
-            if [[ -n $serial ]] &&
-                { [[ $qname == "genesis-serial-$serial" || $qname == "genesis-serial-$serial"-w* ]]; }; then
-                group_ids+="${group_ids:+:}$qid"
-                group_names+="$qname"$'\n'
             fi
         done <<< "$queued"
         to_submit=()
@@ -496,9 +557,13 @@ if $node && ((simultaneous > 1)); then
                 to_submit+=("$number")
             fi
         done
+        if [[ -n $serial ]] && ((${#to_submit[@]} > 0)); then
+            pick_serial_lanes "${#to_submit[@]}"
+        fi
         worker_job=true
         submitted=()
         newly_submitted=0
+        lane_index=0
         for number in ${active_workers[@]+"${active_workers[@]}"}; do
             label=$(printf '%s-w%02d' "$job_name" "$number")
             submitted+=("$(printf '    worker %d: already queued or running (%s)' \
@@ -506,44 +571,56 @@ if $node && ((simultaneous > 1)); then
         done
         for number in ${to_submit[@]+"${to_submit[@]}"}; do
             label=$(printf '%s-w%02d' "$job_name" "$number")
-            serial_worker=$(printf 'genesis-serial-%s-w%02d' "$serial" "$number")
+            serial_worker=""
+            if [[ -n $serial ]]; then
+                lane=${chosen_lanes[lane_index]}
+                lane_index=$((lane_index + 1))
+                serial_worker=$(printf 'genesis-serial-%s-w%02d' "$serial" "$lane")
+            fi
             set_sbatch_options "$label" "$label" "$serial_worker"
             command_line=$(printf '%q ' "$script_dir/run-pipeline.sh" --worker "$number" \
                 --worker-label "$job_name" "$@")
-            # In a serial group, if an earlier run had fewer workers (e.g. a 1-chunk run on w01),
-            # singleton alone would not hold this worker back; wait for that run's jobs on the
-            # initial submission only (not in sbatch_options, which submit_again reuses later).
-            extra_dep=()
-            if [[ -n $serial && -n $group_ids ]] &&
-                ! grep -Fxq -- "$serial_worker" <<< "$group_names"; then
-                extra_dep=("--dependency=singleton,afterany:$group_ids")
+            job_id=$(job_script | sbatch --parsable "${sbatch_options[@]}")
+            if [[ -n $serial && -n ${GENESIS_SERIAL_LANES_FILE:-} ]]; then
+                printf '%s|%s\n' "$job_id" "$serial_worker" >> "$GENESIS_SERIAL_LANES_FILE"
             fi
-            job_id=$(job_script | sbatch --parsable "${sbatch_options[@]}" \
-                ${extra_dep[@]+"${extra_dep[@]}"})
             newly_submitted=$((newly_submitted + 1))
-            submitted+=("$(printf '    worker %d: job %s, log %s' "$number" "$job_id" \
-                "$log_dir/$label-$job_id.out")")
+            if [[ -n $serial ]]; then
+                submitted+=("$(printf '    worker %d: job %s (lane %s), log %s' \
+                    "$number" "$job_id" "$serial_worker" "$log_dir/$label-$job_id.out")")
+            else
+                submitted+=("$(printf '    worker %d: job %s, log %s' "$number" "$job_id" \
+                    "$log_dir/$label-$job_id.out")")
+            fi
         done
         printf 'Submitted %d of %d workers for %d remaining of %d chunks (%s, %s, a whole node each):\n' \
             "$newly_submitted" "$workers" "$remaining" "$count" "${site_options[*]}" "$time_limit"
         printf '%s\n' "${submitted[@]}"
         printf '    status: %s %s\n' "$script_dir/run-status.sh" "$chunks"
         if [[ -n $serial ]]; then
-            printf '    serial: worker K waits for worker K of the runs queued before it in %s.\n' \
-                "$serial"
+            printf '    serial: group %s shares %d whole-node lane(s) (genesis-serial-%s-w01..w%02d).\n' \
+                "$serial" "$simultaneous" "$serial" "$simultaneous"
         fi
         exit 0
     fi
 fi
 
-# One job: in a serial group of whole nodes, in the queue of the groups' first workers.
+# One job: in a whole-node serial group, pick the least-loaded lane in 1..simultaneous.
 serial_name="genesis-serial-$serial"
-if $node; then serial_name+="-w01"; fi
+simultaneous_env=1
+if $node && [[ -n $serial ]]; then
+    load_squeue
+    pick_serial_lanes 1
+    serial_name=$(printf 'genesis-serial-%s-w%02d' "$serial" "${chosen_lanes[0]}")
+    simultaneous_env=$simultaneous
+fi
 set_sbatch_options "$job_name" "" "$serial_name"
 command_line=$(printf '%q ' "$script_dir/run-pipeline.sh" "$@")
 worker_job=false
-simultaneous_env=1
 job_id=$(job_script | sbatch --parsable "${sbatch_options[@]}")
+if $node && [[ -n $serial && -n ${GENESIS_SERIAL_LANES_FILE:-} ]]; then
+    printf '%s|%s\n' "$job_id" "$serial_name" >> "$GENESIS_SERIAL_LANES_FILE"
+fi
 
 resources="$cpus CPUs, $memory"
 if $node; then resources="a whole node"; fi
