@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Source from a Nextflow beforeScript to claim one of SLOTS flock-backed slots under
+# GENESIS_DOWNLOAD_LOCK_DIR for the lifetime of the task shell. Holding FD 9 open until the task
+# exits lets the kernel release the lock automatically if the task fails, is killed, or its node
+# crashes, with no stale lock files to clean up.
+#
+# Usage: source acquire-slot POOL SLOTS
+#
+# Does nothing when GENESIS_DOWNLOAD_LOCK_DIR is unset or empty. Uses util-linux flock when
+# available (Linux/Perlmutter Lustre with cluster-wide flock), falling back to Python fcntl.flock
+# on the same inherited FD 9 (macOS).
+
+_genesis_acquire_slot() {
+    local pool=$1
+    local slots=$2
+    local lock_dir=${GENESIS_DOWNLOAD_LOCK_DIR:-}
+    [[ -n $lock_dir ]] || return 0
+    if [[ ! $slots =~ ^[1-9][0-9]*$ ]]; then
+        printf 'acquire-slot: invalid slot count: %s\n' "$slots" >&2
+        return 1
+    fi
+    if ! mkdir -p "$lock_dir" 2> /dev/null; then
+        printf 'acquire-slot: cannot create %s; proceeding unlocked\n' "$lock_dir" >&2
+        return 0
+    fi
+    local locker=""
+    if command -v flock > /dev/null 2>&1; then
+        locker=flock
+    elif command -v python3 > /dev/null 2>&1; then
+        locker=python3
+    else
+        printf 'acquire-slot: neither flock nor python3 available; proceeding unlocked\n' >&2
+        return 0
+    fi
+    local start=$((RANDOM % slots))
+    local i slot lock_file rc flock_err
+    while :; do
+        for ((i = 0; i < slots; i++)); do
+            slot=$(((start + i) % slots + 1))
+            lock_file="$lock_dir/${pool}-${slot}.lock"
+            if ! exec 9>> "$lock_file" 2> /dev/null; then
+                printf 'acquire-slot: cannot open %s; proceeding unlocked\n' "$lock_file" >&2
+                return 0
+            fi
+            if [[ $locker == flock ]]; then
+                rc=0
+                flock_err=$(flock -n 9 2>&1) || rc=$?
+                if ((rc == 0)); then
+                    return 0
+                fi
+                if [[ -n $flock_err ]] || ((rc != 1)); then
+                    exec 9>&-
+                    printf 'acquire-slot: flock failed (%s); proceeding unlocked\n' \
+                        "${flock_err:-exit $rc}" >&2
+                    return 0
+                fi
+            else
+                rc=0
+                python3 -c 'import fcntl, sys
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(11)
+except OSError as exc:
+    print(f"acquire-slot: flock failed: {exc}; proceeding unlocked", file=sys.stderr)
+    sys.exit(12)' || rc=$?
+                if ((rc == 0)); then
+                    return 0
+                fi
+                if ((rc != 11)); then
+                    exec 9>&-
+                    return 0
+                fi
+            fi
+            exec 9>&-
+        done
+        sleep "${GENESIS_DOWNLOAD_LOCK_POLL:-2}"
+    done
+}
+
+_genesis_acquire_slot "$@"

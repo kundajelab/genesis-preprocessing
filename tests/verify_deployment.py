@@ -2189,6 +2189,11 @@ def check_profile(profile: str, executor: str, runtime: str) -> None:
         assert f"process.resourceLimits.cpus = {cpus}\n" in output, output
         assert "executor.$local.memory = " in output, output
         assert "process.'withName:DOWNLOAD_URLS'.maxForks = 16" in output, output
+        assert "process.'withName:DOWNLOAD_SRA'.maxForks = 64" in output, output
+        assert "acquire-slot\\' download-urls 16" in output, output
+        assert "acquire-slot\\' download-sra 64" in output, output
+        assert "https://ftp.sra.ebi.ac.uk/=http://ftp.sra.ebi.ac.uk/" in output, output
+        assert "https://ftp.sra.ebi.ac.uk/=ftp://ftp.sra.ebi.ac.uk/" in output, output
         assert not re.search(r"^executor\.(pollInterval|submitRateLimit)", output, re.M)
         assert "podman.runOptions = '--user 0:0 --group-add keep-groups'" in output
     if "test" in profile.split(","):
@@ -2224,6 +2229,7 @@ def main() -> None:
             functools.partial(check_default_profiles, folder / "defaults"),
             functools.partial(check_resource_summary, folder / "resources"),
             functools.partial(check_podman_shim, folder / "shim"),
+            functools.partial(check_acquire_slot, folder / "acquire-slot"),
         ]
         if not any(shutil.which(tool, path=BASE_PATH) for tool in ("sbatch", "apptainer")):
             jobs.extend(
@@ -2260,6 +2266,86 @@ def main() -> None:
         "PASS: default profile and references per host, pipeline and series submission, whole-node"
         " runs, chunks and work cleanup, eleven parsed profiles, podman-hpc shim, resource summary"
     )
+
+
+def check_acquire_slot(folder: Path) -> None:
+    """acquire-slot caps concurrent holders via flock and releases immediately on exit or kill."""
+    folder.mkdir()
+    script = ROOT / "workflows/bin/acquire-slot"
+    # Unset GENESIS_DOWNLOAD_LOCK_DIR is a no-op.
+    noop = subprocess.run(
+        ["bash", "-c", f"unset GENESIS_DOWNLOAD_LOCK_DIR; source '{script}' download-urls 1"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert noop.returncode == 0, noop.stderr
+
+    # 6 concurrent workers sharing 2 slots must never exceed 2 simultaneous holders.
+    lock_dir = folder / "locks"
+    events = folder / "events"
+    events.mkdir()
+    env = {
+        **os.environ,
+        "GENESIS_DOWNLOAD_LOCK_DIR": str(lock_dir),
+        "GENESIS_DOWNLOAD_LOCK_POLL": "0.05",
+    }
+    worker_cmd = (
+        f"source '{script}' pool 2; "
+        f'touch "{events}/$1.active"; '
+        f'active=("{events}"/*.active); '
+        f'printf "%d\\n" "${{#active[@]}}" > "{events}/$1.seen"; '
+        f"sleep 0.25; "
+        f'rm -f "{events}/$1.active"'
+    )
+    procs = [subprocess.Popen(["bash", "-c", worker_cmd, "_", str(i)], env=env) for i in range(6)]
+    for proc in procs:
+        assert proc.wait(timeout=30) == 0
+    seen = [int((events / f"{i}.seen").read_text().strip()) for i in range(6)]
+    assert max(seen) == 2, seen
+
+    # Killing a holder with SIGKILL releases its flock immediately so the next waiter proceeds.
+    # Use `exec sleep 30` so bash 3.2 (macOS /bin/bash) replaces itself instead of forking a child
+    # that would outlive SIGKILL and keep FD 9 open.
+    held_marker = folder / "held"
+    holder = subprocess.Popen(
+        [
+            "bash",
+            "-c",
+            f"source '{script}' killtest 1; touch '{held_marker}'; exec sleep 30",
+        ],
+        env=env,
+    )
+    deadline = time.monotonic() + 10
+    while not held_marker.exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    waiter = subprocess.Popen(
+        ["bash", "-c", f"source '{script}' killtest 1; echo acquired"],
+        env=env,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    time.sleep(0.15)
+    assert waiter.poll() is None, "waiter should block while holder is alive"
+    holder.kill()
+    holder.wait(timeout=5)
+    out, _ = waiter.communicate(timeout=10)
+    assert waiter.returncode == 0 and out.strip() == "acquired", (waiter.returncode, out)
+
+    # Without flock or python3 on PATH, acquire-slot warns and proceeds unlocked instead of hanging.
+    empty_path = folder / "empty-bin"
+    empty_path.mkdir()
+    no_tools = subprocess.run(
+        ["/bin/bash", "-c", f"PATH='{empty_path}'; source '{script}' notools 1; echo ok"],
+        env={**env, "PATH": str(empty_path)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert no_tools.returncode == 0 and no_tools.stdout.strip() == "ok", no_tools
+    assert "proceeding unlocked" in no_tools.stderr, no_tools
 
 
 if __name__ == "__main__":

@@ -387,13 +387,24 @@ def check_downloads(work: Path, tools: Path, root: Path, base: str) -> None:
         expected[sample_id] = complete_fastqs(run, mates)
         lines[sample_id] = 8 if missing else 12
         samples.append(sample(sample_id, layout, ena_urls(base, run, layout)))
+    # A paired-end run NCBI loaded with mate 1 in spots 1..N and mate 2 in spots (N+1)..(2*N):
+    # sra-split verifies the split-half layout and renumbers mate 2 QNAMEs to match mate 1.
+    split_r1 = [[str(i + 1), seq, qual] for i, (_n, seq, qual) in enumerate(reads("split_r1"))]
+    split_r2 = [[str(i + 4), seq, qual] for i, (_n, seq, qual) in enumerate(reads("split_r2"))]
+    empty = [["", "", ""] for _ in range(3)]
+    add_sra_run(root, base, "ERR0000012", [split_r1 + empty, empty + split_r2])
+    expected_split_r2 = [[str(i + 1), seq, qual] for i, (_n, seq, qual) in enumerate(split_r2)]
+    expected["split_half_sra"] = complete_fastqs("ERR0000012", [split_r1, expected_split_r2])
+    lines["split_half_sra"] = 12
+    samples.append(sample("split_half_sra", "PE", ena_urls(base, "ERR0000012", "PE")))
     # Fetched from their URLs, each with the reason recorded: a corrupt .sra, a run the locator
-    # does not know, a run of the other layout, and a locator that fails (HTTP 404) for a run the
-    # bucket does not have either.
+    # does not know, a run of the other layout, an interleaved split-spot run that violates the
+    # half-and-half layout, and a locator that fails (HTTP 404) for a run the bucket lacks too.
     fallbacks = {
         "bad_md5": ("SRR0000003", "PE", "the .sra file's MD5 differs from NCBI's"),
         "unknown": ("SRR0000004", "SE", "NCBI's locator lists no .sra file"),
         "wrong_layout": ("SRR0000005", "PE", "its .sra file is not of the sample's layout"),
+        "interleaved_split": ("ERR0000013", "PE", "its .sra file is not of the sample's layout"),
         "no_locator": ("SRR0000007", "SE", "NCBI's locator failed"),
     }
     for sample_id, (run, layout, _reason) in fallbacks.items():
@@ -405,6 +416,14 @@ def check_downloads(work: Path, tools: Path, root: Path, base: str) -> None:
             )
         elif sample_id == "wrong_layout":
             add_sra_run(root, base, run, [reads("single")])
+        elif sample_id == "interleaved_split":
+            # 4 spots: R1, R2, R1, R2 (not 1..2=R1 and 3..4=R2) -> must NOT be paired blindly.
+            r1 = reads("il1")[:2]
+            r2 = reads("il2")[:2]
+            blank = ["", "", ""]
+            add_sra_run(
+                root, base, run, [[r1[0], blank, r1[1], blank], [blank, r2[0], blank, r2[1]]]
+            )
         urls = ena_urls(base, run, layout)
         expected[sample_id] = []
         for mate, url in enumerate(urls, 1):
@@ -492,6 +511,8 @@ def check_downloads(work: Path, tools: Path, root: Path, base: str) -> None:
     for sample_id, run in (("singleton_sra", "SRR0000010"), ("aligned_sra", "SRR0000009")):
         errors = (task["DOWNLOAD_SRA", sample_id] / ".command.err").read_text()
         assert f"{run}: dropped 1 of 3 spots, missing a read" in errors, (sample_id, errors)
+    split_errors = (task["DOWNLOAD_SRA", "split_half_sra"] / ".command.err").read_text()
+    assert "sra-split: paired 3 split-spot mates in ERR0000012.sra" in split_errors, split_errors
     # An aligned run: one fasterq-dump, with technical reads skipped (its default), ENA's read
     # names, and the task's CPUs; no fastq-dump, and no uncompressed FASTQ left.
     aligned_task = task["DOWNLOAD_SRA", "aligned_sra"]

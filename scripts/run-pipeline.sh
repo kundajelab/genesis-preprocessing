@@ -532,6 +532,10 @@ function run_worker {
     # References are already prepared for this whole run; chunk sub-runs must not run a nested
     # .../part-NNNN/references pre-step.
     export GENESIS_REF_LOCK_HELD=1
+    # Share download slots dynamically across simultaneous workers via flock (nextflow.config);
+    # keep the series-wide lock folder if already set for a whole-node serial group.
+    export GENESIS_DOWNLOAD_LOCK_DIR="${GENESIS_DOWNLOAD_LOCK_DIR:-$chunks/download-locks}"
+    mkdir -p -- "$GENESIS_DOWNLOAD_LOCK_DIR"
     while :; do
         if $stopping; then exit 143; fi
         picked_status=0
