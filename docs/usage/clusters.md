@@ -182,7 +182,16 @@ pixi run submit-series series.tsv -T 1-00:00:00 -P /path/runs
 
 `scripts/submit-series.sh` checks the whole file, then submits each run with
 `submit-pipeline --serial GROUP` (the group defaults to the file's basename; `-S` sets it), passing
-any arguments after the file to every run. The manager jobs share the Slurm name
+any arguments after the file to every run. It also records the series and its workspace, output and
+log folders in `LOG_DIR/series-GROUP.tsv`, so you can watch the whole series in one screen — chunks,
+completed/total samples, Slurm jobs, live worker log progress, scratch quota, and failure summaries:
+
+```bash
+pixi run series-status series --watch           # by serial group (uses LOG_DIR/series-GROUP.tsv)
+pixi run series-status series.tsv --watch 30    # or directly from a series TSV
+```
+
+The manager jobs share the Slurm name
 `genesis-serial-GROUP` and Slurm's `singleton` dependency, so only one runs at a time: when it ends,
 whether it succeeded, failed, ran out of walltime or was cancelled, the next one queued becomes
 eligible and waits in the queue like any other job. Runs start in priority order, which on

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import json
 import os
 import re
 import shutil
@@ -1314,15 +1315,52 @@ def check_submit_series(work: Path) -> None:
             assert option in options, (option, options)
         assert f"--workflow {workflow}" in script and "-R /refs" in script, script
     assert "Zea_mays/rna.tsv" in runs[0][1] and "tss\\ sheet.tsv" in runs[1][1], runs
+    manifest = work / "logs" / "series-my-series.tsv"
+    assert manifest.is_file(), manifest
+    manifest_text = manifest.read_text()
+    assert "# genesis-series-manifest\tv1" in manifest_text, manifest_text
+    assert "# group\tmy-series" in manifest_text, manifest_text
+    assert f"# log_dir\t{logs}" in manifest_text, manifest_text
+    assert "rna-seq\t" in manifest_text and "\tZea_mays/rna\tgenesis-Zea_mays-rna" in manifest_text
+    assert "tss-seq\t" in manifest_text and f"\t{work.name}/tss sheet\t" in manifest_text
+    assert "pixi run series-status my-series --watch" in result.stdout, result.stdout
 
-    # -S names the group.
+    # -S names the group, and submitting another run into the same group appends to the manifest.
     result = series("rna-seq\tZea_mays/rna.tsv\n", "-S", "maize", "my-series.tsv", "-L", logs)
     assert result.returncode == 0, result
     assert "--job-name=genesis-serial-maize" in submitted()[0][0], submitted()
+    result = series("tss-seq\ttss sheet.tsv\n", "-S", "maize", "my-series.tsv", "-L", logs)
+    assert result.returncode == 0, result
+    maize_manifest = (work / "logs" / "series-maize.tsv").read_text()
+    assert "Zea_mays/rna" in maize_manifest and f"{work.name}/tss sheet" in maize_manifest
 
-    # A dry run checks and prints, and queues nothing.
-    result = series(text, "--dry-run", "my-series.tsv")
+    # Options passed after -- (-w, -P, -L) are still captured for the series manifest.
+    after_dash_logs = work / "after-dash-logs"
+    after_dash_ws = work / "after-dash-ws"
+    after_dash_persist = work / "after-dash-persist"
+    result = series(
+        "rna-seq\tZea_mays/rna.tsv\n",
+        "-S",
+        "afterdash",
+        "my-series.tsv",
+        "-L",
+        str(after_dash_logs),
+        "--",
+        "-w",
+        str(after_dash_ws),
+        "-P",
+        str(after_dash_persist),
+    )
+    assert result.returncode == 0, result
+    after_dash_manifest = (after_dash_logs / "series-afterdash.tsv").read_text()
+    assert f"# workspace\t{after_dash_ws}" in after_dash_manifest, after_dash_manifest
+    assert f"# persist_dir\t{after_dash_persist}" in after_dash_manifest, after_dash_manifest
+
+    # A dry run checks and prints, queues nothing, and writes no manifest.
+    dry_logs = work / "dry-logs"
+    result = series(text, "--dry-run", "my-series.tsv", "-L", str(dry_logs))
     assert result.returncode == 0 and not submitted(), result
+    assert not dry_logs.exists(), dry_logs
     assert result.stdout.count("submit-pipeline.sh -S my-series") == 2, result.stdout
 
     # Every problem is reported, with its line, and nothing is queued.
@@ -1350,10 +1388,297 @@ def check_submit_series(work: Path) -> None:
     result = series("# nothing yet\n", "my-series.tsv")
     assert result.returncode == 2 and "No runs" in result.stderr, result
 
-    # A failed submission stops the series and says which runs are queued.
-    result = series(text, "my-series.tsv", "-L", logs, FAIL_AT="2")
+    # A failed submission stops the series, says which runs are queued, and records only those.
+    partial_logs = work / "partial-logs"
+    result = series(text, "my-series.tsv", "-L", str(partial_logs), FAIL_AT="2")
     assert result.returncode == 1 and len(submitted()) == 1, result
     assert "Submitting run 2 of 2 failed; runs 1 to 1 are queued" in result.stderr, result.stderr
+    partial_manifest = (partial_logs / "series-my-series.tsv").read_text()
+    assert "Zea_mays/rna" in partial_manifest and "tss sheet" not in partial_manifest
+
+
+def check_series_status(work: Path) -> None:
+    """series-status.py combines chunks, sample counts, squeue, lfs quota and worker logs."""
+    workspace = work / "workspace"
+    persist = work / "persist"
+    logs = work / "logs"
+    sheets = work / "Arabidopsis_thaliana"
+    for folder in (workspace, persist, logs, sheets):
+        folder.mkdir(parents=True)
+
+    # 1. Chunked rna-seq run: 10 skipped + 3 chunks (done, running with 1/2 outputs, failed).
+    rna_sheet = sheets / "rna.tsv"
+    rna_sheet.write_text("sample_id\tspecies\n")
+    rna_chunks = workspace / "Arabidopsis_thaliana/rna/chunks"
+    rna_chunks.mkdir(parents=True)
+    (rna_chunks / "plan.tsv").write_text(
+        "source\trna.tsv\nsha256\tabc\nchunk_size\t2\nchunks\t3\n"
+        "first_part\t1\nlast_part\t3\nsamples\t5\nskipped\t10\n"
+    )
+    (rna_chunks / "worker-label").write_text("genesis-Arabidopsis_thaliana-rna\n")
+    (rna_chunks / "references.done").touch()
+    (rna_chunks / "part-0001.tsv").write_text(
+        "sample_id\tspecies\nR1\tArabidopsis_thaliana\nR2\tArabidopsis_thaliana\n"
+    )
+    (rna_chunks / "part-0001.done").touch()
+    (rna_chunks / "part-0002.tsv").write_text(
+        "sample_id\tspecies\nR3\tArabidopsis_thaliana\nR4\tArabidopsis_thaliana\n"
+    )
+    (rna_chunks / "part-0002.claim").mkdir()
+    (rna_chunks / "part-0002.claim/g1").symlink_to("2")
+    r3_out = persist / "Arabidopsis_thaliana/rna/part-0002/output/Arabidopsis_thaliana/R3"
+    (r3_out / "qc").mkdir(parents=True)
+    (r3_out / "qc/R3.rna_qc_mqc.tsv").write_text("ok\n")
+    (r3_out / "R3.bw").write_text("bw\n")
+    (rna_chunks / "part-0003.tsv").write_text("sample_id\tspecies\nR5\tArabidopsis_thaliana\n")
+    (rna_chunks / "part-0003.claim").mkdir()
+    (rna_chunks / "part-0003.claim/g1").symlink_to("1")
+    (rna_chunks / "part-0003.failed").write_text("1\n")
+
+    (logs / "genesis-Arabidopsis_thaliana-rna-w02-201.out").write_text(
+        "Nextflow manager: job 201 on nid001\n"
+        "Worker 2: chunk part-0002, 2 of 3: Arabidopsis_thaliana/rna/part-0002\n"
+        "[aa/111111] Submitted process > DOWNLOAD_SRA (R3)\n"
+        "[aa/222222] Submitted process > DOWNLOAD_SRA (R4)\n"
+        "[bb/333333] Submitted process > RNA_ALIGN (R3)\n"
+    )
+    (logs / "genesis-Arabidopsis_thaliana-rna-w01-200.out").write_text(
+        "Worker 1: chunk part-0003, 3 of 3: Arabidopsis_thaliana/rna/part-0003\n"
+        "ERROR ~ Error executing process > 'DOWNLOAD_SRA (R5)'\n"
+        "Work dir:\n"
+        "  /pscratch/work/97/2367f473b2a85656bce982d7f45ee7\n"
+        "PIPELINE FAILED  (demo)\n"
+        "Chunk part-0003 failed (exit status 1); worker 1 stops.\n"
+    )
+
+    # 2. Completed single-chunk atac-seq run (2/2 samples with QC outputs).
+    atac_sheet = sheets / "atac.tsv"
+    atac_sheet.write_text(
+        "sample_id\tspecies\nA1\tArabidopsis_thaliana\nA2\tArabidopsis_thaliana\n"
+    )
+    for sample in ("A1", "A2"):
+        qc = persist / f"Arabidopsis_thaliana/atac/output/Arabidopsis_thaliana/{sample}/qc"
+        qc.mkdir(parents=True)
+        (qc / f"{sample}.atac_qc_mqc.tsv").write_text("ok\n")
+
+    # 3. Pending single-chunk tss-seq run (remote URL, not yet started).
+    tss_url = "https://example.org/Arabidopsis_thaliana/tss.tsv"
+
+    # 4. Failed single-chunk dap-seq run (local sheet, 0/1 samples, failure log).
+    dap_sheet = sheets / "dap.tsv"
+    dap_sheet.write_text("sample_id\tspecies\tcontrol_sample\nD1\tArabidopsis_thaliana\t-\n")
+    (logs / "genesis-Arabidopsis_thaliana-dap-205.out").write_text(
+        "ERROR ~ Error executing process > 'ALIGN (D1)'\n"
+        "Work dir:\n"
+        "  /pscratch/work/cd/ef0123456789abcdef\n"
+        "PIPELINE FAILED  (demo)\n"
+    )
+
+    # Series TSV and matching manifest.
+    series_tsv = work / "demo.tsv"
+    series_tsv.write_text(
+        "workflow\tsample_sheet\n"
+        f"rna-seq\t{rna_sheet}\n"
+        f"atac-seq\t{atac_sheet}\n"
+        f"tss-seq\t{tss_url}\n"
+        f"dap-seq\t{dap_sheet}\n"
+    )
+    (logs / "series-demo.tsv").write_text(
+        "# genesis-series-manifest\tv1\n"
+        "# group\tdemo\n"
+        f"# series_file\t{series_tsv}\n"
+        "# submitted_at\t2026-12-21T08:00:00-0800\n"
+        f"# workspace\t{workspace}\n"
+        f"# persist_dir\t{persist}\n"
+        f"# log_dir\t{logs}\n"
+        "workflow\tsample_sheet\trun_name\tjob_name\n"
+        f"rna-seq\t{rna_sheet}\tArabidopsis_thaliana/rna\tgenesis-Arabidopsis_thaliana-rna\n"
+        f"atac-seq\t{atac_sheet}\tArabidopsis_thaliana/atac\tgenesis-Arabidopsis_thaliana-atac\n"
+        f"tss-seq\t{tss_url}\tArabidopsis_thaliana/tss\tgenesis-Arabidopsis_thaliana-tss\n"
+        f"dap-seq\t{dap_sheet}\tArabidopsis_thaliana/dap\tgenesis-Arabidopsis_thaliana-dap\n"
+    )
+
+    squeue_lines = "\n".join(
+        [
+            "201|genesis-serial-demo-w02|genesis-Arabidopsis_thaliana-rna-w02|RUNNING|0:35:00|12:00:00|nid001|None|(null)",
+            "202|genesis-serial-demo-w01|genesis-Arabidopsis_thaliana-tss|PENDING|0:00|12:00:00||Dependency|singleton(unfulfilled)",
+            "209|genesis-serial-demo-w03|genesis-other-run|PENDING|0:00|12:00:00||Priority|(null)",
+        ]
+    )
+    squeue_bin = f"#!/bin/sh\ncat <<'EOF'\n{squeue_lines}\nEOF\n"
+    lfs_bin = (
+        "#!/bin/sh\n"
+        "printf 'Disk quotas for usr test (uid 1):\\n'\n"
+        "printf '  /pscratch  400  1000  1200  -  25  100  120  -\\n'\n"
+    )
+    env = host_environment(
+        work / "tools",
+        {"squeue": squeue_bin, "lfs": lfs_bin},
+        USER="test",
+    )
+
+    # By serial group name (JSON mode verifies every parsed field).
+    json_run = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/series-status.py"), "-L", str(logs), "--json", "demo"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    data = json.loads(json_run.stdout)
+    assert data["group"] == "demo" and data["squeue_ok"] is True, data
+    assert data["scratch"] == {"space_percent": 40, "inode_percent": 25}, data["scratch"]
+    assert len(data["extra_jobs"]) == 1 and data["extra_jobs"][0]["job_id"] == "209"
+    runs_by_name = {run["entry"]["run_name"]: run for run in data["runs"]}
+    rna = runs_by_name["Arabidopsis_thaliana/rna"]
+    assert rna["state"] == "RUNNING*", rna
+    assert rna["samples_done"] == 13 and rna["samples_total"] == 15, rna
+    assert len(rna["active_workers"]) == 1, rna
+    worker = rna["active_workers"][0]
+    assert worker["chunk"] == "part-0002", worker
+    assert "DOWNLOAD_SRA 2" in worker["activity"] and "RNA_ALIGN 1" in worker["activity"], worker
+    assert len(rna["failures"]) == 1 and rna["failures"][0]["work_hash"] == "97/2367f4", rna
+    assert "DOWNLOAD_SRA (R5)" in rna["failures"][0]["summary"], rna
+
+    atac = runs_by_name["Arabidopsis_thaliana/atac"]
+    assert atac["state"] == "DONE" and atac["samples_done"] == 2 and atac["samples_total"] == 2
+    tss = runs_by_name["Arabidopsis_thaliana/tss"]
+    assert tss["state"] == "PENDING" and tss["samples_total"] is None
+    dap = runs_by_name["Arabidopsis_thaliana/dap"]
+    assert dap["state"] == "FAILED" and dap["samples_done"] == 0 and dap["samples_total"] == 1
+    assert len(dap["failures"]) == 1 and dap["failures"][0]["work_hash"] == "cd/ef0123", dap
+
+    # By series TSV path (human-readable dashboard).
+    table_run = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts/series-status.py"),
+            "-w",
+            str(workspace),
+            "-P",
+            str(persist),
+            "-L",
+            str(logs),
+            str(series_tsv),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    out = table_run.stdout
+    for expected in [
+        "Series: demo",
+        "1 node active",
+        "Scratch: 40% space, 25% inodes",
+        "RUNNING*",
+        "1/3 (1r 1f)",
+        "13/15",
+        "2/2",
+        "202 (Dep, 12h)",
+        "Active workers:",
+        "part-0002",
+        "Failures (2):",
+        "DOWNLOAD_SRA (R5)",
+        "97/2367f4",
+        "ALIGN (D1)",
+        "cd/ef0123",
+        "Other jobs in serial group demo:",
+    ]:
+        assert expected in out, (expected, out)
+
+    # --no-samples skips scanning outputs; missing squeue degrades gracefully.
+    no_squeue_env = host_environment(work / "tools-empty", {}, USER="test")
+    no_samples_run = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts/series-status.py"),
+            "-L",
+            str(logs),
+            "--no-samples",
+            "demo",
+        ],
+        env=no_squeue_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "squeue unavailable" in no_samples_run.stdout, no_samples_run.stdout
+    assert "13/15" not in no_samples_run.stdout, no_samples_run.stdout
+
+    # Unknown target fails cleanly with exit 2.
+    missing = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/series-status.py"), "-L", str(logs), "nope"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing.returncode == 2 and "Series target not found" in missing.stderr, missing
+
+    # Regression checks:
+    # - Extended plan with total_samples does not double-count samples from finished parts.
+    # - Single-chunk -N -S log with /references/output PIPELINE SUCCEEDED + 0/1 samples is not DONE.
+    # - Sibling log prefix (genesis-Sp-refcheck-extra-999.out) does not match genesis-Sp-refcheck.
+    # - Missing squeue reports claimed chunks as UNKNOWN rather than PARTIAL/orphaned.
+    reg_chunks = workspace / "Arabidopsis_thaliana/ext/chunks"
+    reg_chunks.mkdir(parents=True)
+    (reg_chunks / "plan.tsv").write_text(
+        "source\text.tsv\nsha256\txyz\nchunk_size\t2\nchunks\t2\n"
+        "first_part\t1\nlast_part\t2\nparts\tpart-0001.tsv,part-0002.tsv\n"
+        "samples\t1\ntotal_samples\t3\nskipped\t2\n"
+    )
+    (reg_chunks / "worker-label").write_text("genesis-Arabidopsis_thaliana-ext\n")
+    (reg_chunks / "references.done").touch()
+    (reg_chunks / "part-0001.tsv").write_text(
+        "sample_id\tspecies\nE1\tArabidopsis_thaliana\nE2\tArabidopsis_thaliana\n"
+    )
+    (reg_chunks / "part-0001.done").touch()
+    (reg_chunks / "part-0002.tsv").write_text("sample_id\tspecies\nE3\tArabidopsis_thaliana\n")
+    (reg_chunks / "part-0002.claim").mkdir()
+    (reg_chunks / "part-0002.claim/g1").symlink_to("1")
+
+    refcheck_sheet = sheets / "refcheck.tsv"
+    refcheck_sheet.write_text("sample_id\tspecies\nRC1\tArabidopsis_thaliana\n")
+    # Log only succeeded on /references/output, never finished the main run.
+    (logs / "genesis-Arabidopsis_thaliana-refcheck-301.out").write_text(
+        "PIPELINE SUCCEEDED  (refs)\n"
+        "  output: /pscratch/Arabidopsis_thaliana/refcheck/references/output\n"
+    )
+    # Sibling prefix log that failed must NOT match genesis-Arabidopsis_thaliana-refcheck.
+    (logs / "genesis-Arabidopsis_thaliana-refcheck-extra-999.out").write_text(
+        "ERROR ~ Error executing process > 'OTHER'\nPIPELINE FAILED  (sibling)\n"
+    )
+
+    ext_sheet = sheets / "ext.tsv"
+    reg_manifest = logs / "series-reg.tsv"
+    reg_manifest.write_text(
+        "# genesis-series-manifest\tv1\n"
+        "# group\treg\n"
+        f"# workspace\t{workspace}\n"
+        f"# persist_dir\t{persist}\n"
+        f"# log_dir\t{logs}\n"
+        "workflow\tsample_sheet\trun_name\tjob_name\n"
+        f"rna-seq\t{ext_sheet}\tArabidopsis_thaliana/ext\tgenesis-Arabidopsis_thaliana-ext\n"
+        f"atac-seq\t{refcheck_sheet}\tArabidopsis_thaliana/refcheck"
+        "\tgenesis-Arabidopsis_thaliana-refcheck\n"
+    )
+    reg_run = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/series-status.py"), "-L", str(logs), "--json", "reg"],
+        env=no_squeue_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    reg_data = json.loads(reg_run.stdout)
+    reg_by_name = {r["entry"]["run_name"]: r for r in reg_data["runs"]}
+    ext = reg_by_name["Arabidopsis_thaliana/ext"]
+    assert ext["samples_done"] == 2 and ext["samples_total"] == 3, ext
+    assert ext["state"] == "UNKNOWN", ext
+    assert ext["chunks"][1]["state"] == "claimed", ext["chunks"]
+    refcheck = reg_by_name["Arabidopsis_thaliana/refcheck"]
+    assert refcheck["state"] == "UNKNOWN", refcheck
+    assert not refcheck["failures"], refcheck
 
 
 def check_shim_descriptors(work: Path, shim: Path) -> None:
@@ -1657,6 +1982,7 @@ def main() -> None:
                     functools.partial(check_submit_pipeline, folder / "submit"),
                     functools.partial(check_submit_workers, folder / "submit-workers"),
                     functools.partial(check_submit_series, folder / "series"),
+                    functools.partial(check_series_status, folder / "series-status"),
                 ]
             )
         for profile, executor, runtime in [
