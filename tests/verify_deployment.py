@@ -2189,9 +2189,9 @@ def check_profile(profile: str, executor: str, runtime: str) -> None:
         assert f"process.resourceLimits.cpus = {cpus}\n" in output, output
         assert "executor.$local.memory = " in output, output
         assert "process.'withName:DOWNLOAD_URLS'.maxForks = 16" in output, output
-        assert "process.'withName:DOWNLOAD_SRA'.maxForks = 64" in output, output
+        assert "process.'withName:DOWNLOAD_SRA'.maxForks = 128" in output, output
         assert "acquire-slot\\' download-urls 16" in output, output
-        assert "acquire-slot\\' download-sra 64" in output, output
+        assert "acquire-slot\\' download-sra 128" in output, output
         assert "https://ftp.sra.ebi.ac.uk/=http://ftp.sra.ebi.ac.uk/" in output, output
         assert "https://ftp.sra.ebi.ac.uk/=ftp://ftp.sra.ebi.ac.uk/" in output, output
         assert not re.search(r"^executor\.(pollInterval|submitRateLimit)", output, re.M)
