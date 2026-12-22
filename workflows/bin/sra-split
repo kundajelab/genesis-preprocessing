@@ -3,7 +3,8 @@
 #
 # Convert a .sra file into gzipped FASTQs, one per chosen read of the spot: READ=OUTPUT writes
 # every read numbered READ (1 for the first read of each spot) to OUTPUT, with ENA's header
-# ("@RUN.SPOT NAME/READ", bare "+"). Reads of other numbers, and empty reads, are dropped;
+# ("@RUN.SPOT NAME/READ", bare "+"). OUTPUT="-" requires that read for --complete pairing without
+# compressing or writing it. Reads of other numbers, and empty reads, are dropped;
 # --skip-technical drops technical ones before numbering is checked, as ENA's FASTQs do.
 # --complete writes only the spots that have every chosen read, as ENA's RUN_1 and RUN_2 FASTQs
 # hold only complete pairs (it serves the other spots' reads as RUN.fastq.gz).
@@ -78,10 +79,13 @@ route='
         for (i = 1; i <= n; i++) {
             split(pairs[i], kv, "=")
             order[i] = kv[1]
-            command[kv[1]] = "pigz -p " threads " -4 > '\''" kv[2] ".part" slice "'\''"
+            want[kv[1]] = 1
+            if (kv[2] != "-") {
+                command[kv[1]] = "pigz -p " threads " -4 > '\''" kv[2] ".part" slice "'\''"
+            }
         }
     }
-    function write(r, text) {print text | command[r]; opened[r] = 1}
+    function write(r, text) {if (r in command) {print text | command[r]; opened[r] = 1}}
     # The held spot, if it has every chosen read.
     function flush(  i) {
         for (i = 1; i <= n; i++) if (!(order[i] in held)) {split("", held); return}
@@ -94,7 +98,7 @@ route='
     NR % 4 == 2 {sequence = $0}
     NR % 4 == 0 && sequence != "" {
         records[read]++
-        if (!(read in command)) next
+        if (!(read in want)) next
         text = header "\n" sequence "\n+\n" $0
         if (!complete) {write(read, text); next}
         if (spot != current) {flush(); current = spot}
@@ -120,12 +124,15 @@ route_split_half='
         n = split(outputs, pairs, " ")
         for (i = 1; i <= n; i++) {
             split(pairs[i], kv, "=")
-            command[kv[1]] = "pigz -p " threads " -4 > '\''" kv[2] ".part" slice "'\''"
+            want[kv[1]] = 1
+            if (kv[2] != "-") {
+                command[kv[1]] = "pigz -p " threads " -4 > '\''" kv[2] ".part" slice "'\''"
+            }
         }
         bad = 0
         last_spot = 0
     }
-    function write(r, text) {print text | command[r]; opened[r] = 1}
+    function write(r, text) {if (r in command) {print text | command[r]; opened[r] = 1}}
     NR % 4 == 1 {
         header = $0
         spot_tok = $1
@@ -138,7 +145,7 @@ route_split_half='
     NR % 4 == 2 {sequence = $0}
     NR % 4 == 0 && sequence != "" {
         records[read]++
-        if (!(read in command) || spot_num < 1 || spot_num > 2 * half || spot_num == last_spot) {
+        if (!(read in want) || spot_num < 1 || spot_num > 2 * half || spot_num == last_spot) {
             bad = 1
             next
         }
@@ -297,6 +304,7 @@ if ((complete == 1 && aligned == 0 && ${#outputs[@]} == 2 && spots > 0 && spots 
     if ((has_1_and_2 == 1 && split_candidate == 1)); then
         for pair in "${outputs[@]}"; do
             output=${pair#*=}
+            [[ $output == - ]] && continue
             rm -f "$output".part*
         done
         rm -f "$scratch"/*.counts "$scratch"/*.log
@@ -320,6 +328,7 @@ if ((complete == 1 && aligned == 0 && ${#outputs[@]} == 2 && spots > 0 && spots 
         else
             for pair in "${outputs[@]}"; do
                 output=${pair#*=}
+                [[ $output == - ]] && continue
                 rm -f "$output".part*
             done
         fi
@@ -328,6 +337,7 @@ fi
 
 for pair in "${outputs[@]}"; do
     output=${pair#*=}
+    [[ $output == - ]] && continue
     : > "$output"
     for ((k = 0; k < slices; k++)); do
         if [[ -f $output.part$k ]]; then

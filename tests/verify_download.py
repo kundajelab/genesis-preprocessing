@@ -425,6 +425,14 @@ def check_downloads(work: Path, tools: Path, root: Path, base: str) -> None:
     expected["aligned_vfs_retry_sra"] = complete_fastqs("SRR0000014", retry_mates)
     lines["aligned_vfs_retry_sra"] = 12
     samples.append(sample("aligned_vfs_retry_sra", "PE", ena_urls(base, "SRR0000014", "PE")))
+    # A single-end sample pointing at ENA's RUN_1.fastq.gz (mate 1 of a paired-end run): converts
+    # via DOWNLOAD_SRA, keeping only complete pairs' read 1 and discarding mate 2 via "2=-".
+    se_mate1_mates = [reads("sem1_r1"), reads("sem1_r2")]
+    se_mate1_mates[1][2][1:] = ["", ""]
+    add_sra_run(root, base, "SRR0000016", se_mate1_mates)
+    expected["se_mate1_sra"] = [complete_fastqs("SRR0000016", se_mate1_mates)[0]]
+    lines["se_mate1_sra"] = 8
+    samples.append(sample("se_mate1_sra", "SE", [ena_urls(base, "SRR0000016", "PE")[0]]))
     # Fetched from their URLs, each with the reason recorded: a corrupt .sra, a run the locator
     # does not know, a run of the other layout, an interleaved split-spot run that violates the
     # half-and-half layout, an aligned run whose NCBI VFS server fails all 3 tries, and a locator

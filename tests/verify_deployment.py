@@ -2193,7 +2193,7 @@ def check_profile(profile: str, executor: str, runtime: str) -> None:
         assert "acquire-slot\\' download-urls 16" in output, output
         assert "acquire-slot\\' download-sra 128" in output, output
         assert "https://ftp.sra.ebi.ac.uk/=http://ftp.sra.ebi.ac.uk/" in output, output
-        assert "https://ftp.sra.ebi.ac.uk/=ftp://ftp.sra.ebi.ac.uk/" in output, output
+        assert "ftp://ftp.sra.ebi.ac.uk/" not in output, output
         assert not re.search(r"^executor\.(pollInterval|submitRateLimit)", output, re.M)
         assert "podman.runOptions = '--user 0:0 --group-add keep-groups'" in output
     if "test" in profile.split(","):
