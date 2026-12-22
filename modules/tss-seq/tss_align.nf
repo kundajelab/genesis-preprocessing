@@ -22,7 +22,9 @@ process TSS_ALIGN {
     tuple val(meta), path("${meta.id}.bam"), path("${meta.id}.bam.bai"), emit: bam
     tuple val(meta), path("${meta.id}.star.Log.final.out"), emit: log
     script:
-    def sortMemory = Math.max(256L, (task.memory.toMega() * 3 / 4 / task.cpus) as long)
+    // Per sorting thread: cap at 512 MB so samtools's real RSS overhead stays well inside the
+    // container and OOM retries add real headroom rather than scaling the sort buffer back up.
+    def sortMemory = Math.min(512L, Math.max(256L, (task.memory.toMega() / 2 / task.cpus) as long))
     // Extend5pOfRead1: the 5' end is never soft-clipped, so a mismatched cap G stays visible
     // (MD tag) for TSS_CTSS to correct. Template-switching methods align locally instead, which
     // soft-clips the added Gs that the genome lacks. Introns no longer than the longest annotated.

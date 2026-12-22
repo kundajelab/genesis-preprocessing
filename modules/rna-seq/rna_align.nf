@@ -34,8 +34,9 @@ process RNA_ALIGN {
     tuple val(meta), path("${meta.id}.failure-reason.txt"), optional: true, emit: failure
     script:
     def files = [reads].flatten().toSorted { read -> read.name }
-    // Per sorting thread, leaving a quarter of the task's memory for samtools itself.
-    def sortMemory = Math.max(256L, (task.memory.toMega() * 3 / 4 / task.cpus) as long)
+    // Per sorting thread: cap at 512 MB so samtools's real RSS overhead stays well inside the
+    // container and OOM retries add real headroom rather than scaling the sort buffer back up.
+    def sortMemory = Math.min(512L, Math.max(256L, (task.memory.toMega() / 2 / task.cpus) as long))
     // No intron longer than the longest annotated intron (see RNA_ANNOTATION). The gap between
     // mates can hold such an intron plus the unread middle of the insert, up to 1 kb.
     // Up to 20 loci per read, as ENCODE does; gene counts later keep only unique alignments.
