@@ -563,6 +563,15 @@ exit 0
     assert result.returncode == 0 and "All 5 chunks" in result.stdout, result
     assert ran("failing")[-1] == ("part-0002", "false", "2"), ran("failing")
 
+    # Once split (--split-only), a worker reuses chunks/plan.tsv without re-running split-sheet.py,
+    # so editing the upstream sheet while workers wait in the queue does not fail them.
+    changed = sheet("changed")
+    assert launch(changed, "--split-only").returncode == 0
+    changed.write_text(changed.read_text() + "extra_sample\n")
+    result = launch(changed, "--worker", "1", *label, WORKER="1")
+    assert result.returncode == 0 and "All 5 chunks" in result.stdout, result
+    assert [run[0] for run in ran("changed") if run[1] == "false"] == parts, ran("changed")
+
     # A failed references run stops its worker and the others; prepared again, a waiting worker
     # takes over the lock of the worker whose job is not running.
     refs = sheet("refs")

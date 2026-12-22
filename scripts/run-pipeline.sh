@@ -640,10 +640,17 @@ if ((chunk_size > 0)) && ! $remote_sheet && ! $has_existing_outputs &&
 fi
 count=1
 if ((chunk_size > 0)); then
-    count=$(pixi run --manifest-path "$repo_dir" \
-        python "$script_dir/split-sheet.py" --chunk-size "$chunk_size" \
-        --output-dir "$publish_base" --workflow "$workflow" "$sheet" "$chunks" |
-        tail -n 1)
+    # A worker's chunks were already split at submission time (--split-only); reuse plan.tsv
+    # directly so an upstream edit to a remote sheet while jobs wait in the queue does not fail
+    # workers with a sha256 mismatch.
+    if [[ -n $worker && -e $chunks/plan.tsv ]] && ! $split_only; then
+        count=$(awk -F '\t' '$1 == "chunks" {print $2}' "$chunks/plan.tsv")
+    else
+        count=$(pixi run --manifest-path "$repo_dir" \
+            python "$script_dir/split-sheet.py" --chunk-size "$chunk_size" \
+            --output-dir "$publish_base" --workflow "$workflow" "$sheet" "$chunks" |
+            tail -n 1)
+    fi
     if [[ ! $count =~ ^[0-9]+$ ]]; then
         printf 'Could not split %s into chunks\n' "$sheet" >&2
         exit 1
