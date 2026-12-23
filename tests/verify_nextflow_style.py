@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import re
@@ -169,6 +170,20 @@ def check_quantification(work: Path) -> None:
         weighting="primary",
     )
     assert scores(rpm) == [1000000, 1000000, 0]
+    # TRACKS bgzips the bedGraph: BGZF is gzip members back to back, read like any gzip file.
+    lines = coverage.read_bytes().splitlines(keepends=True)
+    compressed = work / "coverage.bedGraph.gz"
+    compressed.write_bytes(b"".join(gzip.compress(line) for line in lines))
+    quantify(
+        bed=bed,
+        bam=bam,
+        coverage=compressed,
+        chrom_sizes=sizes,
+        rpm_output=rpm,
+        rpkm_output=rpkm,
+        weighting="NH",
+    )
+    assert scores(rpkm) == [1.4, 1.4, 0]
     # Overlap edge cases, matching bedtools intersect on half-open intervals.
     edges = work / "edges.bam"
     write_bam(

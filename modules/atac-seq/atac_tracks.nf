@@ -41,6 +41,8 @@ process ATAC_TRACKS {
     samtools index -@ ${task.cpus} '${meta.id}.cuts.bam'
     bamCoverage -b '${meta.id}.cuts.bam' -o '${meta.id}.cuts.counts.bw' --binSize 1 \\
         --normalizeUsing None -p ${task.cpus}
+    # Work folders stay on scratch until the run is cleaned up; only the bigWig is needed.
+    rm '${meta.id}.cuts.bam' '${meta.id}.cuts.bam.bai'
     """
     stub:
     """

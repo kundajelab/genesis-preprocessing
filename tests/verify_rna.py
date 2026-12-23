@@ -44,6 +44,7 @@ HEADER = [
     "reference_fasta",
     "reference_annotation",
     "organelle_contigs",
+    "merge_group",
 ]
 READ_LENGTH = 75
 # Plant-like genes on chr1: short introns, one 3 kb intron (the longest annotated), both strands.
@@ -592,6 +593,12 @@ def check_failures(work: Path, sheet: Path) -> None:
         ),
         # Both rows use plant.fa.gz but name different organelles.
         ("organelles", [rows[0], {**rows[1], "organelle_contigs": "-"}], "disagree on"),
+        # This workflow does not merge samples yet.
+        (
+            "merge-group",
+            [{**rows[0], "merge_group": "pair"}, {**rows[1], "merge_group": "pair"}],
+            "does not merge samples yet",
+        ),
     ):
         candidate = work / f"{suffix}.tsv"
         write_sheet(candidate, changed)

@@ -104,6 +104,8 @@ process SCATAC_FRAGMENTS {
         printf 'No fragments for any listed barcode; check that the barcodes match the fragments\\n' >&2
         exit 1
     }
+    # An uncompressed copy of SAMPLE.fragments.tsv.gz; work folders stay on scratch until cleaned up.
+    rm kept.tsv
     {
         printf '# id: scatac_library\\n# section_name: scATAC libraries\\n# plot_type: table\\n'
         printf 'sample\\tsource_fragments\\tunlisted_barcode_fragments\\torganelle_fragments\\tcells\\tcell_fragments\\n'

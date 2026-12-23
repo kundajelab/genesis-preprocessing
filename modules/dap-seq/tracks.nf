@@ -30,7 +30,7 @@ process TRACKS {
     tuple val(meta), path(bam), path(bai), path(qc_bam), path(qc_bai)
     output:
     tuple val(meta), path("${meta.id}.tracks*.bw"), emit: tracks
-    tuple val(meta), path("${meta.id}.tracks.RPKM.bedGraph"), emit: rpkm
+    tuple val(meta), path("${meta.id}.tracks.RPKM.bedGraph.gz"), emit: rpkm
     script:
     def qcTracks = meta.layout == 'PE' ?
         "make_tracks '${qc_bam}' '${meta.id}.tracks.read1'" : ''
@@ -59,11 +59,14 @@ process TRACKS {
     ${qcTracks}
     bamCoverage -b '${bam}' -o '${meta.id}.tracks.RPKM.bedGraph' \\
         --outFileFormat bedgraph --binSize 1 --normalizeUsing RPKM --exactScaling -p ${task.cpus}
+    # For QUANTIFY only, which reads it compressed. Uncompressed, it took about 1.8 GB of scratch
+    # per sample until the run was cleaned up.
+    bgzip -@ ${task.cpus} '${meta.id}.tracks.RPKM.bedGraph'
     """
     stub:
     """
     touch '${meta.id}.tracks.CPM.bw' '${meta.id}.tracks.plus.CPM.bw' '${meta.id}.tracks.minus.CPM.bw'
     touch '${meta.id}.tracks.plus.5p.counts.bw' '${meta.id}.tracks.minus.5p.counts.bw'
-    printf 'chr1\\t0\\t1000\\t0\\n' > '${meta.id}.tracks.RPKM.bedGraph'
+    printf 'chr1\\t0\\t1000\\t0\\n' | gzip > '${meta.id}.tracks.RPKM.bedGraph.gz'
     """
 }

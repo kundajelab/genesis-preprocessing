@@ -31,9 +31,9 @@ absolute paths.
 One row per library, with this exact tab-separated header:
 
 ```tsv
-sample_id	species	read1_url	read2_url	method	trim_5p	adapter_3p	reference_fasta	reference_annotation	organelle_contigs
-wt_rep1	Arabidopsis_thaliana	https://example.org/wt1.fastq.gz	-	CAGE	9	TCGTATGCCGTCTTCTGCTTG	TAIR10.fa.gz	Araport11.gff3	ChrC,ChrM
-shoot_rep1	Sorghum_bicolor	https://example.org/shoot1_1.fastq.gz	https://example.org/shoot1_2.fastq.gz	Smar2C2	-	CTGTCTCTTATACACATCT	Sbicolor_v5.fa.gz	Sbicolor_v5.1.gff3	Pt,Mt
+sample_id	species	read1_url	read2_url	method	trim_5p	adapter_3p	reference_fasta	reference_annotation	organelle_contigs	merge_group
+wt_rep1	Arabidopsis_thaliana	https://example.org/wt1.fastq.gz	-	CAGE	9	TCGTATGCCGTCTTCTGCTTG	TAIR10.fa.gz	Araport11.gff3	ChrC,ChrM	wt_rep1
+shoot_rep1	Sorghum_bicolor	https://example.org/shoot1_1.fastq.gz	https://example.org/shoot1_2.fastq.gz	Smar2C2	-	CTGTCTCTTATACACATCT	Sbicolor_v5.fa.gz	Sbicolor_v5.1.gff3	Pt,Mt	shoot_rep1
 ```
 
 | Column | Meaning |
@@ -45,6 +45,7 @@ shoot_rep1	Sorghum_bicolor	https://example.org/shoot1_1.fastq.gz	https://example
 | `trim_5p` | Bases to remove from the start of every read, such as a sample barcode or linker, or `-` |
 | `adapter_3p` | The 3′ adapter sequence, or `-` for none |
 | `reference_fasta`, `reference_annotation`, `organelle_contigs` | As for RNA-seq |
+| `merge_group` | Blank, or a name rows share to be merged into one sample; this workflow does not merge samples yet, so it refuses a name shared by several rows |
 
 The fixed 5′ bases differ between studies, not only between methods: check the start of
 a few reads before writing the sheet. GSE136356's CAGE reads, for example, start with a

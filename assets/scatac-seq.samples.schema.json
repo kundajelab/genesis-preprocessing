@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Genesis scATAC sample sheet",
-  "description": "One row per library of published fragments. workflows/scatac-seq.nf also checks the exact header, reference files, reference IDs and per-reference consistency.",
+  "description": "One row per library of published fragments. workflows/scatac-seq.nf also checks the exact header, reference files, reference IDs and per-reference consistency. merge_group may be blank; rows cannot share one, as this workflow does not merge samples yet.",
   "type": "array",
   "minItems": 1,
   "uniqueEntries": [
@@ -74,6 +74,12 @@
           "organelle_contigs"
         ],
         "errorMessage": "organelle_contigs must be comma-separated contig names, or - for none"
+      },
+      "merge_group": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
+        "meta": ["merge_group"],
+        "errorMessage": "merge_group must be blank, or start with a letter, digit or underscore and contain only letters, digits, underscores, periods and hyphens"
       }
     }
   }

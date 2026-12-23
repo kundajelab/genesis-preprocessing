@@ -31,6 +31,8 @@ process SCATAC_PEAKS {
     cut -f1-3 '${fragments}' > fragments.bedpe
     macs3 callpeak -t fragments.bedpe -f BEDPE -g ${meta.nuclear_size} -q 0.01 --keep-dup all \\
         -n '${meta.id}.macs3' --threads ${task.cpus}
+    # An uncompressed copy of the fragments; work folders stay on scratch until cleaned up.
+    rm fragments.bedpe
     gzip -f '${meta.id}.macs3_peaks.narrowPeak'
     """
     stub:
