@@ -10,6 +10,7 @@ run is unavailable, corrupt, or of another layout; a conversion that fails other
 from __future__ import annotations
 
 import csv
+import functools
 import gzip
 import hashlib
 import json
@@ -26,6 +27,7 @@ from verify_pipeline import (
     ROOT,
     executor_limits,
     failed_task_errors,
+    in_parallel,
     run_logged,
     serve,
 )
@@ -327,9 +329,13 @@ def main() -> None:
     passed = False
     try:
         with serve(root, docker=False) as base:
-            check_downloads(work, tools, root, base)
-            check_failure(work, tools, root, base)
-            check_crash(work, tools, root, base)
+            in_parallel(
+                [
+                    functools.partial(check_downloads, work, tools, root, base),
+                    functools.partial(check_failure, work, tools, root, base),
+                    functools.partial(check_crash, work, tools, root, base),
+                ]
+            )
         passed = True
         print("DOWNLOAD SRA and URL checks passed.")
     finally:
@@ -541,8 +547,8 @@ def check_failure(work: Path, tools: Path, root: Path, base: str) -> None:
     ]
     folder = work / "failure"
     published = folder / "published" / "output" / "Plant"
-    # A short time limit, so url-fetch gives up on the unreachable server within seconds.
-    settings = "process { withName: 'DOWNLOAD_URLS' { time = '10s' } }\n"
+    # A short time limit, so url-fetch gives up on the unreachable server within a couple seconds.
+    settings = "process { withName: 'DOWNLOAD_URLS' { time = '4s' } }\n"
     assert run_harness(folder, tools, base, samples, settings=settings) == 0, folder
     tasks = task_folders(folder)
     (sra_task,) = tasks["DOWNLOAD_SRA", "broken"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 import shutil
@@ -9,13 +10,24 @@ import signal
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
+
+from verify_pipeline import in_parallel
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 # Only system folders, so the host's own scheduler or container tools do not decide the result.
 BASE_PATH = "/usr/bin:/bin"
+
+
+def wait_for_file(path: Path, timeout: float = 15.0) -> None:
+    """Wait until path exists, polling quickly instead of sleeping a fixed duration."""
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        assert time.monotonic() < deadline, f"timed out waiting for {path}"
+        time.sleep(0.02)
 
 
 def default_profile(folder: Path, tools: list[str], nersc_host: str = "") -> str:
@@ -406,12 +418,18 @@ exit "${{EXIT:-0}}"
     assert "cpu-hours\t1.000" in summary_lines and "node-hours\tnan" in summary_lines
 
     # Slurm's SIGTERM before the walltime reaches Nextflow, and the job waits for its cleanup.
-    marker = work / "cleaned-up"
+    marker, ready = work / "cleaned-up", work / "ready"
     slow_pixi = (
-        f"#!/bin/bash\ntrap 'sleep 1; touch \"{marker}\"; exit 143' TERM\nsleep 30 &\nwait\n"
+        "#!/bin/bash\n"
+        f'trap \'kill "$sleeper" 2>/dev/null; sleep 0.25; touch "{marker}"; exit 143\' TERM\n'
+        "sleep 30 &\n"
+        "sleeper=$!\n"
+        f'touch "{ready}"\n'
+        'wait "$sleeper"\n'
     )
     stand_in(work / "sherlock", "pixi", slow_pixi)
     assert submit(sherlock, "-R", str(work / "refs"), str(sheet)).returncode == 0
+    ready.unlink(missing_ok=True)
     job_process = subprocess.Popen(
         ["bash", str(script)],
         env={**sherlock, "SCRATCH": str(work / "scratch")},
@@ -419,7 +437,7 @@ exit "${{EXIT:-0}}"
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    time.sleep(3)
+    wait_for_file(ready)
     job_process.send_signal(signal.SIGTERM)
     status = job_process.wait(timeout=30)
     assert status == 143 and marker.exists(), (status, marker.exists())
@@ -698,16 +716,99 @@ def check_resource_summary(work: Path) -> None:
         assert (run_persist / "resources_2026-11-03_00-00-00.tsv").is_file(), name
 
 
+def check_profile(profile: str, executor: str, runtime: str) -> None:
+    """Parse nextflow.config under profile and check its executor, runtime, and caps."""
+    output = subprocess.check_output(
+        [
+            "nextflow",
+            "-C",
+            str(ROOT / "nextflow.config"),
+            "config",
+            str(ROOT / "workflows"),
+            "-profile",
+            profile,
+            "-flat",
+        ],
+        # The strict parser flattens maps (resourceLimits.cpus = ...); the legacy one,
+        # which a shell may select, prints them whole.
+        env={**os.environ, "NXF_SYNTAX_PARSER": "v2"},
+        text=True,
+        timeout=30,
+    )
+    assert f"process.executor = '{executor}'" in output
+    assert f"{runtime}.enabled = true" in output
+    if profile == "nersc":
+        assert "executor.queueSize = 500" in output
+        assert "executor.pollInterval = '5 min'" in output
+        assert "--constraint=cpu --qos=${params.queue ?: 'shared'}" in output
+        assert "toMega() + 512}M" in output
+        assert "podman.runOptions = '--user 0:0 --group-add keep-groups'" in output
+        assert "podman.registry = 'docker.io'" in output
+        assert "podman.temp" not in output
+        assert "process.resourceLimits.cpus = 128" in output
+        assert "process.resourceLimits.memory = '247 GB'" in output
+        assert "process.resourceLimits.time = '2d'" in output
+        # Tasks get no network, except the processes whose scripts reach it. withName
+        # matches a whole name, simple or qualified: DOWNLOAD would not match
+        # DOWNLOAD:DOWNLOAD_SRA.
+        assert "process.containerOptions = '--network=none'" in output
+        selector = re.search(
+            r"process\.'withName:([^']+)'\.containerOptions = '--network=slirp4netns'",
+            output,
+        )
+        assert selector, output
+        online = {
+            name
+            for module in (ROOT / "modules").rglob("*.nf")
+            for name, body in re.findall(
+                r"^process (\w+) \{(.*?)^\}", module.read_text(), re.M | re.S
+            )
+            if re.search(r"\b(curl|aria2c|wget|sra-fetch|prefetch)\b", body)
+        }
+        assert set(selector.group(1).split("|")) == online, (selector.group(1), online)
+    if "test" in profile.split(","):
+        # Every process, whatever it requests.
+        assert "process.resourceLimits.cpus = 1\n" in output, output
+        assert "process.resourceLimits.memory = '2 GB'" in output, output
+        assert "process.resourceLimits.time = '5m'" in output, output
+
+
+def check_podman_shim(folder: Path) -> None:
+    """On NERSC, `podman` is the shim, which hands every argument to podman-hpc unchanged,
+    with PATH minus its own folder: podman-hpc runs podman by name itself."""
+    folder.mkdir()
+    fake = folder / "podman-hpc"
+    fake.write_text('#!/bin/sh\nprintf "%s\\n" "$PATH" "$@"\n')
+    fake.chmod(0o755)
+    shim = ROOT / "scripts/podman-hpc-bin"
+    output = subprocess.check_output(
+        [str(shim / "podman"), "info", "two words"],
+        env={**os.environ, "PATH": f"{shim}:{folder}:{os.environ['PATH']}"},
+        text=True,
+    )
+    path, *arguments = output.splitlines()
+    assert arguments == ["info", "two words"], arguments
+    assert str(shim) not in path.split(":") and str(folder) in path.split(":"), path
+    check_shim_descriptors(folder / "descriptors", shim)
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="genesis-profile-") as temporary:
         folder = Path(temporary)
-        check_default_profiles(folder / "defaults")
-        check_resource_summary(folder / "resources")
+        jobs: list[Callable[[], object]] = [
+            functools.partial(check_default_profiles, folder / "defaults"),
+            functools.partial(check_resource_summary, folder / "resources"),
+            functools.partial(check_podman_shim, folder / "shim"),
+        ]
         if not any(shutil.which(tool, path=BASE_PATH) for tool in ("sbatch", "apptainer")):
-            check_default_references(folder / "references")
-            check_pipeline_references(folder / "pipeline")
-            check_submit_pipeline(folder / "submit")
-            check_submit_series(folder / "series")
+            jobs.extend(
+                [
+                    functools.partial(check_default_references, folder / "references"),
+                    functools.partial(check_pipeline_references, folder / "pipeline"),
+                    functools.partial(check_submit_pipeline, folder / "submit"),
+                    functools.partial(check_submit_series, folder / "series"),
+                ]
+            )
         for profile, executor, runtime in [
             ("local,docker", "local", "docker"),
             ("sherlock", "slurm", "apptainer"),
@@ -721,74 +822,8 @@ def main() -> None:
             ("local,docker,test", "local", "docker"),
             ("nersc,test", "slurm", "podman"),
         ]:
-            output = subprocess.check_output(
-                [
-                    "nextflow",
-                    "-C",
-                    str(ROOT / "nextflow.config"),
-                    "config",
-                    str(ROOT / "workflows"),
-                    "-profile",
-                    profile,
-                    "-flat",
-                ],
-                # The strict parser flattens maps (resourceLimits.cpus = ...); the legacy one,
-                # which a shell may select, prints them whole.
-                env={**os.environ, "NXF_SYNTAX_PARSER": "v2"},
-                text=True,
-                timeout=30,
-            )
-            assert f"process.executor = '{executor}'" in output
-            assert f"{runtime}.enabled = true" in output
-            if profile == "nersc":
-                assert "executor.queueSize = 500" in output
-                assert "executor.pollInterval = '5 min'" in output
-                assert "--constraint=cpu --qos=${params.queue ?: 'shared'}" in output
-                assert "toMega() + 512}M" in output
-                assert "podman.runOptions = '--user 0:0 --group-add keep-groups'" in output
-                assert "podman.registry = 'docker.io'" in output
-                assert "podman.temp" not in output
-                assert "process.resourceLimits.cpus = 128" in output
-                assert "process.resourceLimits.memory = '247 GB'" in output
-                assert "process.resourceLimits.time = '2d'" in output
-                # Tasks get no network, except the processes whose scripts reach it. withName
-                # matches a whole name, simple or qualified: DOWNLOAD would not match
-                # DOWNLOAD:DOWNLOAD_SRA.
-                assert "process.containerOptions = '--network=none'" in output
-                selector = re.search(
-                    r"process\.'withName:([^']+)'\.containerOptions = '--network=slirp4netns'",
-                    output,
-                )
-                assert selector, output
-                online = {
-                    name
-                    for module in (ROOT / "modules").rglob("*.nf")
-                    for name, body in re.findall(
-                        r"^process (\w+) \{(.*?)^\}", module.read_text(), re.M | re.S
-                    )
-                    if re.search(r"\b(curl|aria2c|wget|sra-fetch|prefetch)\b", body)
-                }
-                assert set(selector.group(1).split("|")) == online, (selector.group(1), online)
-            if "test" in profile.split(","):
-                # Every process, whatever it requests.
-                assert "process.resourceLimits.cpus = 1\n" in output, output
-                assert "process.resourceLimits.memory = '2 GB'" in output, output
-                assert "process.resourceLimits.time = '5m'" in output, output
-        # On NERSC, `podman` is the shim, which hands every argument to podman-hpc unchanged,
-        # with PATH minus its own folder: podman-hpc runs podman by name itself.
-        fake = folder / "podman-hpc"
-        fake.write_text('#!/bin/sh\nprintf "%s\\n" "$PATH" "$@"\n')
-        fake.chmod(0o755)
-        shim = ROOT / "scripts/podman-hpc-bin"
-        output = subprocess.check_output(
-            [str(shim / "podman"), "info", "two words"],
-            env={**os.environ, "PATH": f"{shim}:{folder}:{os.environ['PATH']}"},
-            text=True,
-        )
-        path, *arguments = output.splitlines()
-        assert arguments == ["info", "two words"], arguments
-        assert str(shim) not in path.split(":") and str(folder) in path.split(":"), path
-        check_shim_descriptors(folder / "descriptors", shim)
+            jobs.append(functools.partial(check_profile, profile, executor, runtime))
+        in_parallel(jobs)
     print(
         "PASS: default profile and references per host, pipeline and series submission, ten"
         " parsed profiles, podman-hpc shim, resource summary"
