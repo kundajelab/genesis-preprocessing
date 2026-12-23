@@ -20,8 +20,8 @@ function usage {
     cat << EOF
 Usage: $0 [ARGS] [--] INPUT.tsv [NEXTFLOW_ARGS]
 
-Run a pipeline on exactly one sample sheet: a file, or an http(s) URL ending in .tsv, which
-Nextflow reads directly. Each run saves the sheet it used beside its trace files.
+Run a pipeline on exactly one sample sheet: a file, or an http(s) URL ending in .tsv or .tsv.gz,
+which Nextflow reads directly. Each run saves the sheet it used beside its trace files.
 * Work and the Nextflow log go in WORKSPACE/RUN_NAME/; published output and trace files go
   in PERSIST_DIR/RUN_NAME/, or with the rest when there is no persist folder.
 * Nextflow is launched from WORKSPACE/RUN_NAME, so -resume picks up that run's history.
@@ -216,7 +216,10 @@ if [[ -n "$persist_dir" ]]; then
 fi
 # The sheet is an absolute path or a URL by now, so it has a folder.
 if [[ -z $run_name ]]; then
-    run_name="$(basename -- "$(dirname -- "$sheet")")/$(basename -- "$sheet" .tsv)"
+    sheet_base=$(basename -- "$sheet")
+    sheet_base=${sheet_base%.gz}
+    sheet_base=${sheet_base%.tsv}
+    run_name="$(basename -- "$(dirname -- "$sheet")")/$sheet_base"
 fi
 # Whole-node runs in a serial group share one download-lock folder across all active lanes.
 if [[ -n ${GENESIS_SERIAL_GROUP:-} && ,$profile, == *,node,* ]]; then
@@ -634,7 +637,7 @@ else
         fi
     done
 fi
-if ((chunk_size > 0)) && ! $remote_sheet && ! $has_existing_outputs &&
+if ((chunk_size > 0)) && ! $remote_sheet && [[ $sheet != *.gz ]] && ! $has_existing_outputs &&
     [[ ! -e $chunks/plan.tsv ]] && (($(awk 'END {print NR}' "$sheet") <= chunk_size + 1)); then
     chunk_size=0
 fi

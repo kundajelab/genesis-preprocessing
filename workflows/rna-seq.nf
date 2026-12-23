@@ -127,6 +127,12 @@ workflow {
             tuple(meta + [genome_size: ref.length, max_intron: maxIntron], reads, index)
         }
     RNA_ALIGN(alignmentInputs)
+    // A sample STAR could not align (reads longer than DEF_readSeqLengthMax) has no BAM, so no
+    // counts, tracks, or RNA QC: only its failure reason.
+    RNA_ALIGN.out.failure.subscribe { meta, reason ->
+        log.warn("${meta.id}: skipped alignment (${reason.text.trim()}); see " +
+                 "${meta.id}.failure-reason.txt")
+    }
     aligned = RNA_ALIGN.out.bam.map { meta, bam, bai -> tuple(meta.ref_id, meta, bam, bai) }
         .combine(annotations, by: 0)
     RNA_COUNTS(aligned.map { _refId, meta, bam, bai, _ref, gtf, _rrna, _maxIntron ->

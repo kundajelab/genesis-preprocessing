@@ -370,6 +370,9 @@ def check_retry_policy(work: Path) -> None:
         "tail-oom": filler + oom,
         "timeout": "task output\nslurmstepd: error: *** JOB 7 ON nid001 CANCELLED AT"
         " 2026-11-13T12:44:25 DUE TO TIME LIMIT ***\n",
+        "container-eintr": "Error: statfs /pscratch/work: interrupted system call\n",
+        "container-stale": "Error: open /pscratch/work: Stale file handle\n",
+        "container-permanent": "Error: manifest unknown: image not found\n",
     }.items():
         (logs / name).mkdir(parents=True)
         (logs / name / ".command.log").write_text(text)
@@ -396,6 +399,10 @@ def check_retry_policy(work: Path) -> None:
     timed_out = harness("timeout")
     assert timed_out.returncode == 0, timed_out.stdout + timed_out.stderr
     assert "attempt 2 memory 100 time 20" in timed_out.stdout, timed_out.stdout
+    # An exit 125 with a transient container runtime error retries with the same memory and time.
+    container = harness("container")
+    assert container.returncode == 0, container.stdout + container.stderr
+    assert "attempt 2 memory 100 time 10" in container.stdout, container.stdout
     # The local executor stops an attempt at its time limit with SIGTERM (143): twice the time.
     overran = harness("local-timeout")
     assert overran.returncode == 0, overran.stdout + overran.stderr

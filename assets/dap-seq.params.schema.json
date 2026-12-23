@@ -15,14 +15,14 @@
           "type": "string",
           "format": "file-path",
           "exists": true,
-          "pattern": "^[^,]+\\.tsv$",
-          "errorMessage": "Supply exactly one input TSV with --input INPUT.tsv",
-          "description": "Exactly one sample TSV."
+          "pattern": "^[^,]+\\.tsv(\\.gz)?$",
+          "errorMessage": "Supply exactly one input TSV with --input INPUT.tsv (or INPUT.tsv.gz)",
+          "description": "Exactly one sample TSV (plain or .tsv.gz)."
         },
         "run_name": {
           "type": "string",
           "pattern": "^[^/]+(/[^/]+)?(/(part-[0-9]+|references))?$",
-          "description": "Run folder under workspace: NAME or FOLDER/NAME, with /part-NNNN for a chunk of a run (run-pipeline.sh --chunk-size), or /references for its workers' references run. Defaults to the input sheet's folder and basename without .tsv, e.g. Sorghum_bicolor/dap-seq-curated."
+          "description": "Run folder under workspace: NAME or FOLDER/NAME, with /part-NNNN for a chunk of a run (run-pipeline.sh --chunk-size), or /references for its workers' references run. Defaults to the input sheet's folder and basename without .tsv or .tsv.gz, e.g. Sorghum_bicolor/dap-seq-curated."
         },
         "references": {
           "type": "string",

@@ -38,11 +38,49 @@ unavailable() {
 
 md5=
 size=
-if located=$(curl --fail --silent --show-error --location --connect-timeout 60 \
+if located=$(curl --fail --silent --show-error --location --connect-timeout 60 --max-time 60 \
     --retry 3 --retry-all-errors --retry-delay 10 "$locate_url$run"); then
-    # The first file of type sra: its MD5, then its first location's link.
-    located=$(grep -o '"type": *"sra".*' <<< "$located") ||
-        unavailable "NCBI's locator lists no .sra file"
+    # Extract only the first file object of type "sra" from "files": [...] so MD5 and link never
+    # bleed from a subsequent non-sra file object.
+    located=$(awk '
+        { text = text $0 "\n" }
+        END {
+            pos = index(text, "\"files\"")
+            if (pos == 0) exit 1
+            s = substr(text, pos)
+            arr = index(s, "[")
+            if (arr == 0) exit 1
+            s = substr(s, arr + 1)
+            n = length(s)
+            depth = 0; in_str = 0; esc = 0; start = 0
+            for (i = 1; i <= n; i++) {
+                c = substr(s, i, 1)
+                if (in_str) {
+                    if (esc) { esc = 0 }
+                    else if (c == "\\") { esc = 1 }
+                    else if (c == "\"") { in_str = 0 }
+                    continue
+                }
+                if (c == "\"") { in_str = 1; continue }
+                if (c == "{") {
+                    if (depth == 0) start = i
+                    depth++
+                } else if (c == "}") {
+                    depth--
+                    if (depth == 0 && start > 0) {
+                        obj = substr(s, start, i - start + 1)
+                        if (obj ~ /"type"[[:space:]]*:[[:space:]]*"sra"/) {
+                            print obj
+                            exit 0
+                        }
+                        start = 0
+                    }
+                } else if (c == "]" && depth == 0) {
+                    break
+                }
+            }
+            exit 1
+        }' <<< "$located") || unavailable "NCBI's locator lists no .sra file"
     md5=$(grep -o '"md5": *"[0-9a-f]\{32\}"' <<< "$located" | head -n 1 |
         grep -o '[0-9a-f]\{32\}') || true
     link=$(grep -o '"link": *"[^"]*"' <<< "$located" | head -n 1 |
@@ -54,7 +92,7 @@ else
     # The size of the last response, after any redirects. curl prints a failed response's
     # headers too, so its status is checked before they are read.
     headers=$(curl --fail --silent --show-error --location --head --connect-timeout 60 \
-        --retry 3 --retry-delay 10 "$link") || unavailable "NCBI's locator failed"
+        --max-time 60 --retry 3 --retry-delay 10 "$link") || unavailable "NCBI's locator failed"
     size=$(tr -d '\r' <<< "$headers" |
         awk 'tolower($1) == "content-length:" { n = $2 } END { print n }')
     [[ $size =~ ^[1-9][0-9]*$ ]] || unavailable "NCBI's locator failed"

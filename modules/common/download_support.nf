@@ -3,13 +3,27 @@
 // (modules/scatac-seq/scatac_download.nf).
 
 // The size in bytes the server reports for a URL (HTTP HEAD), or -1 if it reports none.
-def contentLength(url) {
+// Follows cross-protocol redirects (HTTP <-> HTTPS) that HttpURLConnection declines by default.
+// A stub run fetches nothing, so it does not ask.
+def contentLength(url, hops = 0) {
+    if (workflow.stubRun || hops >= 5) {
+        return -1L
+    }
     try {
         def connection = URI.create(url).toURL().openConnection() as java.net.HttpURLConnection
+        connection.instanceFollowRedirects = false
         connection.requestMethod = 'HEAD'
         connection.connectTimeout = 10000
         connection.readTimeout = 10000
-        def length = connection.responseCode == 200 ? connection.contentLengthLong : -1L
+        def code = connection.responseCode
+        if (code in [301, 302, 303, 307, 308]) {
+            def location = connection.getHeaderField('Location')
+            connection.disconnect()
+            return location
+                ? contentLength(URI.create(url).resolve(location).toString(), hops + 1)
+                : -1L
+        }
+        def length = code == 200 ? connection.contentLengthLong : -1L
         connection.disconnect()
         return length
     } catch (Exception _error) {

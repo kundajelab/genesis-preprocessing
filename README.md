@@ -93,8 +93,8 @@ nodes](docs/usage/clusters.md#chunks-on-several-nodes) at once (`pixi run run-st
 far they have got), and how to [queue a series of runs one at a
 time](docs/usage/clusters.md#queue-runs-one-at-a-time) with `pixi run submit-series`. The pipeline
 checks the whole sheet before starting any task.
-The sheet can also be an `https` URL ending in `.tsv`; each run saves the sheet it read in its
-`trace/` folder.
+The sheet can also be gzipped (`.tsv.gz`) or an `https` URL ending in `.tsv` or `.tsv.gz`; each
+run saves the uncompressed sheet it read in its `trace/` folder.
 
 Small test sheets for every workflow are in [samplesheets/](samplesheets/README.md).
 

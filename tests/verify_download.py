@@ -356,6 +356,7 @@ def main() -> None:
                     functools.partial(check_downloads, work, tools, root, base),
                     functools.partial(check_failure, work, tools, root, base),
                     functools.partial(check_crash, work, tools, root, base),
+                    functools.partial(check_fetch_scripts, work, tools, root, base),
                 ]
             )
         passed = True
@@ -722,6 +723,100 @@ def check_crash(work: Path, tools: Path, root: Path, base: str) -> None:
     errors = failed_task_errors(folder / "work")
     assert "fastq-dump stand-in: crashed" in errors, errors[-3000:]
     assert "sra-split failed" in errors, errors[-3000:]
+
+
+def check_fetch_scripts(work: Path, tools: Path, root: Path, base: str) -> None:
+    """sra-fetch scopes JSON parsing to the sra file object; url-fetch recovers from range errors
+    and clamps retry sleeps to its time budget."""
+    folder = work / "scripts"
+    folder.mkdir()
+    env = {**os.environ, "PATH": f"{ROOT / 'workflows/bin'}:{tools}:{os.environ['PATH']}"}
+
+    # 1. sra-fetch must not bleed md5/link from a subsequent non-sra file object.
+    bleed_run = "SRR0000091"
+    other_url = f"{base}/other/not-sra.fastq"
+    publish(root, base, other_url, b"not-sra\n")
+    bleed_json = {
+        "version": "2",
+        "result": [
+            {
+                "bundle": bleed_run,
+                "status": 200,
+                "files": [
+                    {"accession": bleed_run, "type": "sra", "name": bleed_run, "locations": []},
+                    {
+                        "accession": bleed_run,
+                        "type": "fastq",
+                        "md5": hashlib.md5(b"not-sra\n").hexdigest(),
+                        "locations": [{"link": other_url}],
+                    },
+                ],
+            }
+        ],
+    }
+    publish(root, base, f"{base}/sdl/{bleed_run}", json.dumps(bleed_json).encode())
+    bleed = subprocess.run(
+        ["sra-fetch", f"{base}/sdl/", bleed_run],
+        cwd=folder,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert bleed.returncode == 2 and "gave no MD5 or link" in bleed.stdout, bleed
+
+    # 2. sra-fetch finds md5/link even when md5 precedes "type": "sra" in the sra file object.
+    reordered_run = "SRR0000092"
+    reordered_bytes = b"reordered-sra-payload"
+    reordered_link = f"{base}/sra/{reordered_run}/{reordered_run}"
+    publish(root, base, reordered_link, reordered_bytes)
+    reordered_json = {
+        "version": "2",
+        "result": [
+            {
+                "bundle": reordered_run,
+                "status": 200,
+                "files": [
+                    {
+                        "md5": hashlib.md5(reordered_bytes).hexdigest(),
+                        "locations": [{"link": reordered_link}],
+                        "type": "sra",
+                    }
+                ],
+            }
+        ],
+    }
+    publish(root, base, f"{base}/sdl/{reordered_run}", json.dumps(reordered_json).encode())
+    reordered = subprocess.run(
+        ["sra-fetch", f"{base}/sdl/", reordered_run],
+        cwd=folder,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert reordered.returncode == 0, reordered
+    assert (folder / f"{reordered_run}.sra").read_bytes() == reordered_bytes
+
+    # 3. url-fetch discards a partial file when the server cannot resume (curl exit 33) and retries
+    # cleanly from byte 0.
+    range_url = f"{base}/range/payload.bin"
+    publish(root, base, range_url, b"hello-world")
+    partial = folder / "partial.bin"
+    partial.write_bytes(b"stale-partial-data")
+    range_res = subprocess.run(
+        ["url-fetch", str(partial), "10", "1", range_url],
+        cwd=folder,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert range_res.returncode == 0, range_res
+    assert partial.read_bytes() == b"hello-world"
 
 
 if __name__ == "__main__":

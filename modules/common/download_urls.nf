@@ -62,12 +62,20 @@ process DOWNLOAD_URLS {
     }
 
     # Each mate's URLs on a line, read from a here-document so that no URL is parsed as shell code.
+    # Both mates share one wall-clock budget (4/5 of task.time) so a slow mate 1 cannot push mate 2
+    # past the task's time limit.
+    deadline=\$((SECONDS + ${seconds}))
     mate=0
     while read -r -u 3 -a urls; do
         mate=\$((mate + 1))
         file="${id}.read\$mate.fastq.gz"
+        mate_seconds=\$((deadline - SECONDS))
+        if ((mate_seconds <= 0)); then
+            give_up "read\$mate: no time left before task time limit"
+        fi
+        mate_window=\$((mate_seconds / 2 < ${window} ? mate_seconds / 2 : ${window}))
         status=0
-        reason=\$(url-fetch "\$file" ${seconds} ${window} "\${urls[@]}" 2>> "\$log") || status=\$?
+        reason=\$(url-fetch "\$file" "\$mate_seconds" "\$mate_window" "\${urls[@]}" 2>> "\$log") || status=\$?
         if ((status == 2)); then
             give_up "read\$mate: \$reason"
         elif ((status != 0)); then

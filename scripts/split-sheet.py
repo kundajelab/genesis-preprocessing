@@ -22,6 +22,7 @@ order, filled up to SAMPLES rows each; a group larger than SAMPLES gets a chunk 
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import os
 import re
@@ -40,11 +41,15 @@ class SplitError(Exception):
 
 
 def read_sheet(sheet: str) -> bytes:
-    """The sheet's bytes, from a file or an http(s) URL."""
+    """The sheet's uncompressed bytes, from a file or an http(s) URL (gzip supported)."""
     if sheet.startswith(("http://", "https://")):
         with urllib.request.urlopen(sheet, timeout=300) as response:  # noqa: S310 (checked above)
-            return response.read()
-    return Path(sheet).read_bytes()
+            raw = response.read()
+    else:
+        raw = Path(sheet).read_bytes()
+    if sheet.endswith(".gz") or raw[:2] == b"\x1f\x8b":
+        return gzip.decompress(raw)
+    return raw
 
 
 def find(parent: dict[str, str], name: str) -> str:
@@ -132,9 +137,10 @@ def is_complete_output(
     if workflow == "atac-seq":
         return (entity_dir / "qc" / f"{entity_id}.atac_qc_mqc.tsv").is_file()
     if workflow == "rna-seq":
-        return (entity_dir / "qc" / f"{entity_id}.rna_qc_mqc.tsv").is_file() and any(
-            entity_dir.glob("*.bw")
-        )
+        return (
+            (entity_dir / "qc" / f"{entity_id}.rna_qc_mqc.tsv").is_file()
+            and any(entity_dir.glob("*.bw"))
+        ) or any(entity_dir.glob("*.failure-reason.txt"))
     if workflow == "tss-seq":
         return (entity_dir / "qc" / f"{entity_id}.tss_qc_mqc.tsv").is_file()
     if workflow in {"scatac-seq", "scatac-reads"}:

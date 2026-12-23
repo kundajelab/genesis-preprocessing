@@ -1,7 +1,7 @@
 // Retries for processes whose memory and time needs are hard to predict. Such a process
 // estimates both from its inputs and retries only when an attempt ran out of memory or of time,
-// with twice that resource each time, or was terminated by the system, with the same resources;
-// any other failure stops the run as before:
+// with twice that resource each time, or failed for a transient system/container-runtime reason,
+// with the same resources; any other failure stops the run as before:
 //
 //     include { oomMemoryOf ; retryTimeOf ; retryErrorStrategy } from '../common/retry'
 //
@@ -14,16 +14,16 @@
 // NOTE: these must be called inside a directive closure. A bare call in a process body is taken
 // for a directive name and fails with "Unknown process directive".
 
-// Whether the end of the Slurm log of the job in workDir, its .command.log, contains text. Only
-// the end is read, which is where Slurm writes its reports.
-def slurmLogEndContains(workDir, text) {
+// The end of the task log in workDir, its .command.log (up to 64 KB), where Slurm and
+// podman-hpc/docker write their reports. Empty when workDir is null or the log cannot be read.
+def taskLogEnd(workDir) {
     if (workDir == null) {
-        return false
+        return ''
     }
     def logFile = java.nio.file.Paths.get(workDir.toString(), '.command.log')
     try {
         if (!java.nio.file.Files.exists(logFile)) {
-            return false
+            return ''
         }
         // NOTE: a ByteBuffer rather than a byte array, which Nextflow's script syntax cannot create
         java.nio.channels.FileChannel.open(logFile).withCloseable { log ->
@@ -31,11 +31,17 @@ def slurmLogEndContains(workDir, text) {
             def tail = java.nio.ByteBuffer.allocate(tailSize as int)
             // A read of a regular file fills the buffer, up to the end of the file.
             log.read(tail, log.size() - tailSize)
-            return new String(tail.array(), 0, tail.position(), 'UTF-8').contains(text)
+            return new String(tail.array(), 0, tail.position(), 'UTF-8')
         }
     } catch (IOException _exception) {
-        return false
+        return ''
     }
+}
+
+// Whether the end of the Slurm log of the job in workDir, its .command.log, contains text. Only
+// the end is read, which is where Slurm writes its reports.
+def slurmLogEndContains(workDir, text) {
+    taskLogEnd(workDir).contains(text)
 }
 
 // Whether Slurm recorded killing processes of the job in workDir for running out of memory:
@@ -59,7 +65,8 @@ def slurmReportedTimeLimit(workDir) {
 //   whose worker processes were killed can wait for them until then, as bamCoverage does.
 //   Without an OOM kill, either is only out of time, which more memory would not help.
 def wasOutOfMemory(exitStatus, workDir) {
-    exitStatus in [135, 137] || (exitStatus in [1, 140, 143] && slurmReportedOutOfMemory(workDir))
+    exitStatus in [135, 137] ||
+        (exitStatus in [1, 140, 143, Integer.MAX_VALUE] && slurmReportedOutOfMemory(workDir))
 }
 
 // Whether an attempt, by its trace record, ran for at least 95% of the time it requested.
@@ -90,8 +97,31 @@ def wasOutOfTime(exitStatus, workDir, trace = null) {
 // Whether an attempt ended without an exit status for a reason Slurm did not log: cancelled by the
 // system, or its node failed (Nextflow: "terminated for an unknown reason"; exit status
 // Integer.MAX_VALUE). Retried with the same memory and time, since neither ran out.
-def wasTerminatedExternally(exitStatus, workDir) {
-    exitStatus == Integer.MAX_VALUE && !wasOutOfTime(exitStatus, workDir)
+def wasTerminatedExternally(exitStatus, workDir, trace = null) {
+    exitStatus == Integer.MAX_VALUE &&
+        !wasOutOfMemory(exitStatus, workDir) &&
+        !wasOutOfTime(exitStatus, workDir, trace)
+}
+
+// Whether podman-hpc, podman, or docker exited 125 with a transient system, filesystem, or lock
+// error in the task log (e.g. Lustre EINTR "statfs ...: interrupted system call"). Permanent
+// exit-125 failures (bad image, unknown flag, missing mount) match none of these and still stop
+// the run. Retried with the same memory and time, since neither ran out.
+def wasTransientContainerError(exitStatus, workDir) {
+    if (exitStatus != 125) {
+        return false
+    }
+    def tail = taskLogEnd(workDir).toLowerCase(java.util.Locale.ROOT)
+    return [
+        'interrupted system call',
+        'stale file handle',
+        'resource temporarily unavailable',
+        'input/output error',
+        'transport endpoint is not connected',
+        'database is locked',
+        'timed out',
+        'text file busy',
+    ].any { message -> tail.contains(message) }
 }
 
 // Memory for this attempt: the estimate on the first, then twice the last attempt's when it ran
@@ -119,7 +149,8 @@ def retryTimeOf(task, baseTime) {
 
 // Retry an attempt only when it ran out of memory or of time, and not when it already had the
 // most of that the profile allows (resourceLimits): the next attempt would get the same again.
-// Also retry, with the same resources, an attempt the system terminated.
+// Also retry, with the same resources, an attempt the system terminated or that hit a transient
+// container-runtime error (exit 125 with a recognized runtime/filesystem message in the log).
 def retryErrorStrategy(task) {
     def memoryCeiling = task.resourceLimits?.memory
     def timeCeiling = task.resourceLimits?.time
@@ -128,6 +159,7 @@ def retryErrorStrategy(task) {
     def retryMemory = wasOutOfMemory(task.exitStatus, task.workDir) && !memoryAtCeiling
     // In errorStrategy, previousTrace is the attempt that just failed.
     def retryTime = wasOutOfTime(task.exitStatus, task.workDir, task.previousTrace) && !timeAtCeiling
-    def terminated = wasTerminatedExternally(task.exitStatus, task.workDir)
-    retryMemory || retryTime || terminated ? 'retry' : 'terminate'
+    def terminated = wasTerminatedExternally(task.exitStatus, task.workDir, task.previousTrace)
+    def containerError = wasTransientContainerError(task.exitStatus, task.workDir)
+    retryMemory || retryTime || terminated || containerError ? 'retry' : 'terminate'
 }

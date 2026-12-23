@@ -57,6 +57,11 @@ while :; do
                 # A local failure: writing FILE (23), reading (26), or out of memory (27).
                 23 | 26 | 27) exit 1 ;;
             esac
+            # Partial file cannot be resumed (server lacks Range support or partial size exceeds
+            # remote): discard it so the next try starts cleanly from byte 0.
+            if ((status == 33)) || { ((status == 22)) && [[ $error == *416* ]]; }; then
+                rm -f -- "$file"
+            fi
             # No progress: on to the next URL. Progress: resume from this URL now, and start
             # the rounds afresh.
             after=0
@@ -66,7 +71,11 @@ while :; do
             pause=30
         done
     done
-    wait=$((window - SECONDS < pause ? window - SECONDS : pause))
+    until_window=$((window - SECONDS))
+    until_stop=$((stop - SECONDS))
+    wait=$pause
+    ((until_window < wait)) && wait=$until_window
+    ((until_stop < wait)) && wait=$until_stop
     ((wait > 0)) || break
     sleep "$wait"
     pause=$((pause * 2 < 300 ? pause * 2 : 300))

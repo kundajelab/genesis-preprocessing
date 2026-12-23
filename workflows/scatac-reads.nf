@@ -63,7 +63,7 @@ def checkSamples(sheet, rows, references) {
             error("${params.input}: gene annotation missing: ${row.reference_genes}")
         }
         if (row.chemistry == 'sci-atac' && row.barcode_whitelist != '-') {
-            error("${params.input}: ${row.sample_id}: sci-atac barcodes are combinatorial; set " +
+            error("${params.input}: ${row.id}: sci-atac barcodes are combinatorial; set " +
                   "barcode_whitelist to -")
         }
         if (row.barcode_whitelist != '-' && !references.resolve(row.barcode_whitelist).isFile() &&

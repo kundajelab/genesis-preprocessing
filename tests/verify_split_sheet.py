@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import gzip
 import http.server
 import subprocess
 import sys
@@ -170,6 +171,7 @@ def check_url(work: Path) -> None:
     served = work / "served"
     served.mkdir()
     (served / "remote.tsv").write_text(HEADER + row("a") + row("b"))
+    (served / "remote.tsv.gz").write_bytes(gzip.compress((HEADER + row("a") + row("b")).encode()))
 
     class Quiet(http.server.SimpleHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002 (overrides)
@@ -185,6 +187,21 @@ def check_url(work: Path) -> None:
         assert result.returncode == 0 and result.stdout == "2\n", result
         assert samples(work / "remote/part-0002.tsv") == ["b"]
         assert url in (work / "remote/plan.tsv").read_text()
+        gz_url = f"http://127.0.0.1:{server.server_address[1]}/remote.tsv.gz"
+        gz_result = split(gz_url, work / "remote-gz", 1)
+        assert gz_result.returncode == 0 and gz_result.stdout == "2\n", gz_result
+        assert samples(work / "remote-gz/part-0002.tsv") == ["b"]
+        # Same uncompressed content has the same sha256, so plan reuse works across .tsv/.tsv.gz.
+        reuse = split(gz_url, work / "remote", 1)
+        assert reuse.returncode == 0 and reuse.stdout == "2\n", reuse
+        local_gz = work / "local.tsv.gz"
+        local_gz.write_bytes(gzip.compress((HEADER + row("a") + row("b") + row("c")).encode()))
+        local_res = split(local_gz, work / "local-gz", 2)
+        assert local_res.returncode == 0 and local_res.stdout == "2\n", local_res
+        assert samples(work / "local-gz/part-0002.tsv") == ["c"]
+        bad_gz = work / "corrupt.tsv.gz"
+        bad_gz.write_bytes(b"not gzip data")
+        assert split(bad_gz, work / "corrupt-gz", 1).returncode == 2
     finally:
         server.shutdown()
         server.server_close()
@@ -330,6 +347,24 @@ def check_skip_existing_outputs(work: Path) -> None:
     # Reusing the same non-contiguous plan must succeed instead of complaining about part-0002.
     reuse = split(gap_sheet1, gap_chunks, 1, output_dir=gap_out, workflow="atac-seq")
     assert reuse.returncode == 0 and reuse.stdout == "2\n", reuse
+
+    # RNA-seq alignment failure (failure-reason.txt without download-errors.log) is skipped,
+    # whereas a download failure (with download-errors.log) is kept to retry.
+    rna_out = work / "out_rna_failures"
+    for sample_id, files in [
+        ("r_align_fail", ["r_align_fail.failure-reason.txt"]),
+        ("r_dl_fail", ["r_dl_fail.failure-reason.txt", "r_dl_fail.download-errors.log"]),
+    ]:
+        base = rna_out / "output" / "Zea_mays" / sample_id
+        base.mkdir(parents=True, exist_ok=True)
+        for name in files:
+            (base / name).write_text("failed\n")
+    rna_sheet = work / "rna_failures.tsv"
+    rna_sheet.write_text("sample_id\tspecies\nr_align_fail\tZea_mays\nr_dl_fail\tZea_mays\n")
+    rna_chunks = work / "chunks_rna_failures"
+    rna_res = split(rna_sheet, rna_chunks, 10, output_dir=rna_out, workflow="rna-seq")
+    assert rna_res.returncode == 0 and rna_res.stdout == "1\n", rna_res
+    assert (rna_chunks / "part-0001.tsv").read_text() == "sample_id\tspecies\nr_dl_fail\tZea_mays\n"
 
 
 def main() -> None:
