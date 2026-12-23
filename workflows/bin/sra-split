@@ -3,7 +3,8 @@
 #
 # Convert a .sra file into gzipped FASTQs, one per chosen read of the spot: READ=OUTPUT writes
 # every read numbered READ (1 for the first read of each spot) to OUTPUT, with ENA's header
-# ("@RUN.SPOT NAME/READ", bare "+"). Reads of other numbers, and empty reads, are dropped;
+# ("@RUN.SPOT NAME/READ", bare "+"). OUTPUT="-" requires that read for --complete pairing without
+# compressing or writing it. Reads of other numbers, and empty reads, are dropped;
 # --skip-technical drops technical ones before numbering is checked, as ENA's FASTQs do.
 # --complete writes only the spots that have every chosen read, as ENA's RUN_1 and RUN_2 FASTQs
 # hold only complete pairs (it serves the other spots' reads as RUN.fastq.gz).
@@ -22,7 +23,9 @@
 #
 # Prints, on stdout, "spots<TAB>N"; with --complete, "complete<TAB>N", the spots written; and then
 # "READ<TAB>RECORDS" for each read number seen, written or not, for the caller to check the
-# layout. Exits 1 when a tool fails or the reads converted do not add up to the run's spots.
+# layout. Exits 2 when fasterq-dump on an aligned run fails every retry due to a remote NCBI
+# reference/VFS server error (so DOWNLOAD_SRA can fall back to DOWNLOAD_URLS). Exits 1 when a tool
+# fails otherwise or the reads converted do not add up to the run's spots.
 #
 # Used by DOWNLOAD_SRA and DOWNLOAD_SCATAC_READS. Nextflow puts this folder,
 # workflows/bin/ beside the workflow scripts, on each task's PATH, inside the container too; the
@@ -76,10 +79,13 @@ route='
         for (i = 1; i <= n; i++) {
             split(pairs[i], kv, "=")
             order[i] = kv[1]
-            command[kv[1]] = "pigz -p " threads " -4 > '\''" kv[2] ".part" slice "'\''"
+            want[kv[1]] = 1
+            if (kv[2] != "-") {
+                command[kv[1]] = "pigz -p " threads " -4 > '\''" kv[2] ".part" slice "'\''"
+            }
         }
     }
-    function write(r, text) {print text | command[r]; opened[r] = 1}
+    function write(r, text) {if (r in command) {print text | command[r]; opened[r] = 1}}
     # The held spot, if it has every chosen read.
     function flush(  i) {
         for (i = 1; i <= n; i++) if (!(order[i] in held)) {split("", held); return}
@@ -92,7 +98,7 @@ route='
     NR % 4 == 2 {sequence = $0}
     NR % 4 == 0 && sequence != "" {
         records[read]++
-        if (!(read in command)) next
+        if (!(read in want)) next
         text = header "\n" sequence "\n+\n" $0
         if (!complete) {write(read, text); next}
         if (spot != current) {flush(); current = spot}
@@ -108,18 +114,151 @@ route='
         exit failed
     }'
 
+# Second-pass router for paired-end runs NCBI loaded with unlinked mates: spots 1..half hold only
+# read 1 and spots (half+1)..(2*half) hold only read 2 in matching order. Verifies that invariant
+# for every spot (recording bad=1 on any violation) and renumbers read 2 QNAMEs from spot_num to
+# (spot_num - half) so mate 1 and mate 2 share the same read ID.
+# shellcheck disable=SC2016 # Single quotes keep the awk program's $ fields.
+route_split_half='
+    BEGIN {
+        n = split(outputs, pairs, " ")
+        for (i = 1; i <= n; i++) {
+            split(pairs[i], kv, "=")
+            want[kv[1]] = 1
+            if (kv[2] != "-") {
+                command[kv[1]] = "pigz -p " threads " -4 > '\''" kv[2] ".part" slice "'\''"
+            }
+        }
+        bad = 0
+        last_spot = 0
+    }
+    function write(r, text) {if (r in command) {print text | command[r]; opened[r] = 1}}
+    NR % 4 == 1 {
+        header = $0
+        spot_tok = $1
+        read = $0
+        sub(/.*\//, "", read)
+        spot_num = spot_tok
+        sub(/.*\./, "", spot_num)
+        spot_num += 0
+    }
+    NR % 4 == 2 {sequence = $0}
+    NR % 4 == 0 && sequence != "" {
+        records[read]++
+        if (!(read in want) || spot_num < 1 || spot_num > 2 * half || spot_num == last_spot) {
+            bad = 1
+            next
+        }
+        last_spot = spot_num
+        if (spot_num <= half) {
+            if (read != "1") {bad = 1; next}
+        } else {
+            if (read != "2") {bad = 1; next}
+            pair = spot_num - half
+            idx = index(header, " ")
+            if (idx > 0) {
+                prefix = substr(header, 1, idx - 1)
+                sub(/\.[0-9]+$/, "." pair, prefix)
+                header = prefix substr(header, idx)
+                suffix = " " spot_num "/" read
+                slen = length(suffix)
+                hlen = length(header)
+                if (hlen >= slen && substr(header, hlen - slen + 1) == suffix) {
+                    header = substr(header, 1, hlen - slen) " " pair "/" read
+                }
+            } else {
+                sub(/\.[0-9]+$/, "." pair, header)
+            }
+        }
+        write(read, header "\n" sequence "\n+\n" $0)
+    }
+    END {
+        printf "bad\t%d\n", bad > counts
+        failed = 0
+        for (r in opened) if (close(command[r]) != 0) failed = 1
+        for (r in records) printf "%s\t%d\n", r, records[r] > counts
+        close(counts)
+        exit failed
+    }'
+
+run_fastq_slices() {
+    local program=$1 half_arg=$2
+    local k first last pid range entry failed=0
+    local pids=()
+    for ((k = 0; k < slices; k++)); do
+        first=$((k * spots / slices + 1))
+        last=$(((k + 1) * spots / slices))
+        ((first <= last)) || continue
+        (
+            set -o pipefail
+            # shellcheck disable=SC2016 # fastq-dump expands $ac, $si, $sn and $ri itself.
+            fastq-dump ${technical[@]+"${technical[@]}"} -N "$first" -X "$last" --split-spot -Z \
+                --defline-seq '@$ac.$si $sn/$ri' --defline-qual '+' "$sra" 2> "$scratch/$k.log" |
+                awk -v outputs="${outputs[*]}" -v slice="$k" -v threads="$threads" \
+                    -v complete="$complete" -v half="$half_arg" -v counts="$scratch/$k.counts" \
+                    "$program"
+        ) &
+        pids+=("$!:$first-$last:$k")
+    done
+    for entry in ${pids[@]+"${pids[@]}"}; do
+        IFS=: read -r pid range k <<< "$entry"
+        wait "$pid" || {
+            printf 'sra-split: spots %s of %s failed:\n' "$range" "$sra" >&2
+            tail -n 5 "$scratch/$k.log" >&2
+            failed=1
+        }
+    done
+    ((failed == 0)) || exit 1
+    if ((${#pids[@]} == 0)); then
+        read_spots=0
+        return 0
+    fi
+    # fastq-dump's own count, "Read N spots for RUN", from each slice.
+    read_spots=$(cat "$scratch"/*.log 2> /dev/null |
+        awk '/^Read [0-9]+ spots/ {n += $2} END {print n + 0}')
+}
+
+aligned=0
 if vdb-dump --table_enum "$sra" | grep -q '^tbl *: *PRIMARY_ALIGNMENT$'; then
+    aligned=1
     technical=(--include-technical)
     ((skip_technical == 0)) || technical=()
-    mkdir "$scratch/tmp"
-    # shellcheck disable=SC2016 # fasterq-dump expands $ac, $si, $sn and $ri itself.
-    fasterq-dump ${technical[@]+"${technical[@]}"} --split-spot -e "$slices" -t "$scratch/tmp" \
-        -o "$scratch/reads.fastq" --seq-defline '@$ac.$si $sn/$ri' --qual-defline '+' \
-        "$sra" > "$scratch/0.log" 2>&1 || {
+    retry_base=${SRA_SPLIT_RETRY_DELAY:-30}
+    converted=0
+    vfs_error=0
+    for try in 1 2 3; do
+        rm -rf "$scratch/tmp" "$scratch/reads.fastq"
+        mkdir "$scratch/tmp"
+        # shellcheck disable=SC2016 # fasterq-dump expands $ac, $si, $sn and $ri itself.
+        if fasterq-dump ${technical[@]+"${technical[@]}"} --split-spot -e "$slices" \
+            -t "$scratch/tmp" -o "$scratch/reads.fastq" \
+            --seq-defline '@$ac.$si $sn/$ri' --qual-defline '+' \
+            "$sra" > "$scratch/0.log" 2>&1; then
+            converted=1
+            break
+        fi
+        # Aligned .sra files fetch RefSeq chromosomes over HTTP via NCBI's VFS resolver; retry
+        # transient server errors (e.g. HTTP 500) before signalling fallback (exit 2).
+        if grep -qE "rcVFS|virtual file system module|rcNetwork|network system module|can't open .* as a RefSeq" \
+            "$scratch/0.log"; then
+            vfs_error=1
+            printf 'sra-split: fasterq-dump remote reference lookup failed on %s (try %d/3):\n' \
+                "$sra" "$try" >&2
+            grep -m 5 -E 'err:|warn:' "$scratch/0.log" >&2 || tail -n 5 "$scratch/0.log" >&2
+            if ((try < 3)); then
+                sleep $((retry_base * try))
+                continue
+            fi
+            break
+        fi
         printf 'sra-split: fasterq-dump failed on %s:\n' "$sra" >&2
-        tail -n 5 "$scratch/0.log" >&2
+        grep -m 5 -E 'err:|warn:' "$scratch/0.log" >&2 || tail -n 5 "$scratch/0.log" >&2
         exit 1
-    }
+    done
+    if ((converted == 0)); then
+        ((vfs_error == 1)) && exit 2
+        exit 1
+    fi
     rm -r "$scratch/tmp"
     # fasterq-dump's own count, "spots read : N".
     read_spots=$(awk '/^spots read/ {gsub(/,/, ""); n = $NF} END {print n + 0}' "$scratch/0.log")
@@ -134,42 +273,71 @@ else
     ((slices <= spots)) || slices=$((spots > 0 ? spots : 1))
     technical=()
     ((skip_technical == 0)) || technical=(--skip-technical)
-    pids=()
-    for ((k = 0; k < slices; k++)); do
-        first=$((k * spots / slices + 1))
-        last=$(((k + 1) * spots / slices))
-        ((first <= last)) || continue
-        (
-            set -o pipefail
-            # shellcheck disable=SC2016 # fastq-dump expands $ac, $si, $sn and $ri itself.
-            fastq-dump ${technical[@]+"${technical[@]}"} -N "$first" -X "$last" --split-spot -Z \
-                --defline-seq '@$ac.$si $sn/$ri' --defline-qual '+' "$sra" 2> "$scratch/$k.log" |
-                awk -v outputs="${outputs[*]}" -v slice="$k" -v threads="$threads" \
-                    -v complete="$complete" -v counts="$scratch/$k.counts" "$route"
-        ) &
-        pids+=("$!:$first-$last:$k")
-    done
-    failed=0
-    for entry in ${pids[@]+"${pids[@]}"}; do
-        IFS=: read -r pid range k <<< "$entry"
-        wait "$pid" || {
-            printf 'sra-split: spots %s of %s failed:\n' "$range" "$sra" >&2
-            tail -n 5 "$scratch/$k.log" >&2
-            failed=1
-        }
-    done
-    ((failed == 0)) || exit 1
-    # fastq-dump's own count, "Read N spots for RUN", from each slice.
-    read_spots=$(cat "$scratch"/*.log 2> /dev/null |
-        awk '/^Read [0-9]+ spots/ {n += $2} END {print n + 0}')
+    run_fastq_slices "$route" 0
 fi
 if ((spots > 0 && read_spots != spots)); then
     printf 'sra-split: read %s spots of %s in %s\n' "$read_spots" "$spots" "$sra" >&2
     exit 1
 fi
 
+if compgen -G "$scratch/*.counts" > /dev/null; then
+    summary=$(cat "$scratch"/*.counts 2> /dev/null |
+        awk -F '\t' '{n[$1] += $2} END {for (r in n) printf "%s\t%d\n", r, n[r]}' |
+        sort -k1,1n)
+else
+    summary=""
+fi
+reported_spots=$spots
+
+# When --complete found zero paired spots in a 2-mate unaligned run, check if NCBI loaded mate 1
+# into spots 1..(spots/2) and mate 2 into spots (spots/2+1)..spots (as latf-load does for some ENA
+# paired runs whose read names it did not pair). Re-split only when every spot obeys that layout.
+if ((complete == 1 && aligned == 0 && ${#outputs[@]} == 2 && spots > 0 && spots % 2 == 0)); then
+    half=$((spots / 2))
+    has_1_and_2=$(printf '%s\n' "${outputs[@]}" |
+        awk -F '=' '{seen[$1] = 1} END {print (seen["1"] && seen["2"] ? 1 : 0)}')
+    split_candidate=$(awk -F '\t' -v half="$half" '
+        $1 == "complete" {comp = $2; next}
+        {reads++; count[$1] = $2}
+        END {print (comp == 0 && reads == 2 && count["1"] == half && count["2"] == half ? 1 : 0)}' \
+        <<< "$summary")
+    if ((has_1_and_2 == 1 && split_candidate == 1)); then
+        for pair in "${outputs[@]}"; do
+            output=${pair#*=}
+            [[ $output == - ]] && continue
+            rm -f "$output".part*
+        done
+        rm -f "$scratch"/*.counts "$scratch"/*.log
+        run_fastq_slices "$route_split_half" "$half"
+        if ((read_spots != spots)); then
+            printf 'sra-split: read %s spots of %s in %s\n' "$read_spots" "$spots" "$sra" >&2
+            exit 1
+        fi
+        split_summary=$(cat "$scratch"/*.counts 2> /dev/null |
+            awk -F '\t' '{n[$1] += $2} END {for (r in n) printf "%s\t%d\n", r, n[r]}' |
+            sort -k1,1n)
+        split_ok=$(awk -F '\t' -v half="$half" '
+            $1 == "bad" {bad = $2; next}
+            {reads++; count[$1] = $2}
+            END {print (bad == 0 && reads == 2 && count["1"] == half && count["2"] == half ? 1 : 0)}' \
+            <<< "$split_summary")
+        if ((split_ok == 1)); then
+            printf 'sra-split: paired %d split-spot mates in %s\n' "$half" "$sra" >&2
+            reported_spots=$half
+            summary=$(printf 'complete\t%d\n1\t%d\n2\t%d\n' "$half" "$half" "$half")
+        else
+            for pair in "${outputs[@]}"; do
+                output=${pair#*=}
+                [[ $output == - ]] && continue
+                rm -f "$output".part*
+            done
+        fi
+    fi
+fi
+
 for pair in "${outputs[@]}"; do
     output=${pair#*=}
+    [[ $output == - ]] && continue
     : > "$output"
     for ((k = 0; k < slices; k++)); do
         if [[ -f $output.part$k ]]; then
@@ -178,8 +346,8 @@ for pair in "${outputs[@]}"; do
         fi
     done
 done
-printf 'spots\t%s\n' "$spots"
-cat "$scratch"/*.counts 2> /dev/null |
-    awk -F '\t' '{n[$1] += $2} END {for (r in n) printf "%s\t%d\n", r, n[r]}' |
-    sort -k1,1n
+printf 'spots\t%s\n' "$reported_spots"
+if [[ -n $summary ]]; then
+    printf '%s\n' "$summary"
+fi
 rm -r "$scratch"

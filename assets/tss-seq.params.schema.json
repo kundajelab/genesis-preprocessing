@@ -21,8 +21,8 @@
         },
         "run_name": {
           "type": "string",
-          "pattern": "^[^/]+(/[^/]+)?$",
-          "description": "Run folder under workspace: NAME or FOLDER/NAME. Defaults to the input sheet's folder and basename without .tsv, e.g. Sorghum_bicolor/dap-seq-curated."
+          "pattern": "^[^/]+(/[^/]+)?(/(part-[0-9]+|references))?$",
+          "description": "Run folder under workspace: NAME or FOLDER/NAME, with /part-NNNN for a chunk of a run (run-pipeline.sh --chunk-size), or /references for its workers' references run. Defaults to the input sheet's folder and basename without .tsv, e.g. Sorghum_bicolor/dap-seq-curated."
         },
         "references": {
           "type": "string",
@@ -39,6 +39,11 @@
           "type": "string",
           "format": "directory-path",
           "description": "Long-term storage for published output and trace files, in persist_dir/run_name; work stays in the workspace. Default: the run folder in the workspace."
+        },
+        "references_only": {
+          "type": "boolean",
+          "default": false,
+          "description": "Only build, or check, the references the sheet's samples need (chromosome sizes and indexes) in the references folder, processing no samples. Workers of a chunked run (run-pipeline.sh --worker) run this once before claiming chunks, so that no two build the same index."
         }
       }
     },
@@ -59,8 +64,8 @@
         },
         "url_alternatives": {
           "type": "string",
-          "pattern": "^[^=,\\s]+=[^,\\s]+(,[^=,\\s]+=[^,\\s]+)*$",
-          "default": "https://download.cncb.ac.cn/=ftp://download.cncb.ac.cn/,https://download.big.ac.cn/=ftp://download.big.ac.cn/",
+          "pattern": "^(|[^=,\\s]+=[^,\\s]+(,[^=,\\s]+=[^,\\s]+)*)$",
+          "default": "https://download.cncb.ac.cn/=ftp://download.cncb.ac.cn/,https://download.big.ac.cn/=ftp://download.big.ac.cn/,https://ftp.sra.ebi.ac.uk/=http://ftp.sra.ebi.ac.uk/",
           "errorMessage": "Parameter --url_alternatives must be comma-separated PREFIX=ALTERNATIVE pairs",
           "description": "Comma-separated PREFIX=ALTERNATIVE pairs: DOWNLOAD fetches a URL beginning with PREFIX with ALTERNATIVE in its place when the URL fails, e.g. CNCB's FTP server when its HTTPS one is down."
         }

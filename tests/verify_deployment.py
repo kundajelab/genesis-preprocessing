@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import functools
+import json
 import os
 import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Callable
@@ -234,12 +236,469 @@ def check_pipeline_references(work: Path) -> None:
     renamed = launch(local, "-R", str(given), "-n", "mine", str(sheet))
     assert values(renamed, "--run_name") == ["mine"], renamed
     # A sheet at a URL goes to Nextflow unchanged, which reads it; its folder and basename name
-    # the run.
+    # the run. Unchunked, as this pixi runs no split-sheet.py (verify_split_sheet reads URLs).
     url = "https://example.org/sheets/remote.tsv"
-    remote = launch(local, "-R", str(given), url)
+    remote = launch(local, "-R", str(given), "--chunk-size", "0", url)
     assert values(remote, "--input") == [url], remote
     assert values(remote, "--run_name") == ["sheets/remote"], remote
     assert (work / "workspace" / "sheets" / "remote").is_dir()
+
+
+def check_run_chunks(work: Path) -> None:
+    """run-pipeline.sh runs a long sheet in chunks, one after another, and cleans up after runs.
+
+    A run that succeeds is summarized and its work folder deleted, unless --no-clean-work or the
+    work folder is one Nextflow arguments name; a failed chunk stops the run, which a rerun
+    resumes.
+    """
+    work.mkdir(parents=True)
+    runs = work / "runs.txt"
+    # pixi runs split-sheet.py with this Python; as Nextflow, it records the run, leaves a work
+    # folder and a trace file, and fails for the run named FAIL_RUN. The run named SLOW_RUN waits
+    # to be signalled, and then still succeeds, as a run that was finishing does.
+    started = work / "started"
+    pixi = f"""#!/bin/sh
+shift 3
+if [ "$1" = python ]; then shift; exec '{sys.executable}' "$@"; fi
+input=""
+while [ $# -gt 0 ]; do
+    case "$1" in --workspace) w=$2 ;; --run_name) r=$2 ;; --input) input=$2 ;; esac
+    shift
+done
+printf '%s\\t%s\\n' "$r" "$(tail -n +2 "$input" | cut -f 1 | paste -s -d , -)" >> '{runs}'
+mkdir -p "$w/$r/trace" "$w/$r/work/ab/cdef1234"
+trace="$w/$r/trace/execution_trace_2026-12-01_00-00-00.txt"
+printf 'hash\\tnative_id\\tstatus\\trealtime\\t%%cpu\\tpeak_rss\\twchar' > "$trace"
+printf '\\tcpus\\tmemory\\n' >> "$trace"
+printf 'ab/cdef12\\t1\\tCOMPLETED\\t1h\\t100%%\\t1 GB\\t1 GB\\t2\\t4 GB\\n' >> "$trace"
+printf '#!/bin/bash\\nbash .command.sh\\n' > "$w/$r/work/ab/cdef1234/.command.run"
+[ "$r" = "${{FAIL_RUN:-}}" ] && exit 1
+if [ "$r" = "${{SLOW_RUN:-}}" ]; then
+    trap 'kill "$sleeper"; exit 0' TERM
+    sleep 30 &
+    sleeper=$!
+    touch '{started}'
+    wait
+fi
+exit 0
+"""
+    local = host_environment(work / "tools", {"pixi": pixi, "docker": TRUE})
+    workspace = work / "workspace"
+    sheet = work / "dap.tsv"
+    header = "sample_id\tcontrol_sample\n"
+    # c1 controls t1 and t2, so the three share a chunk, though chunks are of 2.
+    sheet.write_text(header + "t1\tc1\nc1\t-\nt2\tc1\ns3\t-\ns4\t-\n")
+
+    def launch(*arguments: str, **variables: str) -> subprocess.CompletedProcess[str]:
+        runs.unlink(missing_ok=True)
+        return subprocess.run(
+            [str(ROOT / "scripts/run-pipeline.sh"), "-w", str(workspace), "-R", str(work / "refs"),
+             *arguments],
+            env={**local, **variables}, cwd=work, capture_output=True, text=True,
+        )  # fmt: skip
+
+    def ran() -> list[list[str]]:
+        return [line.split("\t") for line in runs.read_text().splitlines()]
+
+    run = workspace / work.name / "dap"
+    chunks = run / "chunks"
+    result = launch("--chunk-size", "2", str(sheet), FAIL_RUN=f"{work.name}/dap/part-0002")
+    assert result.returncode == 1, result
+    assert ran() == [[f"{work.name}/dap/part-0001", "t1,c1,t2"], [f"{work.name}/dap/part-0002",
+                     "s3,s4"]], ran()  # fmt: skip
+    assert (chunks / "part-0001.done").exists() and not (chunks / "part-0002.done").exists()
+    assert "Chunk part-0002 did not finish (exit status 1)" in result.stderr, result.stderr
+    # The chunk that succeeded was summarized and its work deleted; the failed one keeps its work.
+    assert (run / "part-0001/resources_2026-12-01_00-00-00.tsv").is_file()
+    assert not (run / "part-0001/work").exists() and (run / "part-0002/work").is_dir()
+    # A rerun skips the chunk done and resumes the other.
+    result = launch("--chunk-size", "2", str(sheet), "-resume")
+    assert result.returncode == 0 and "All 2 chunks" in result.stdout, result
+    assert ran() == [[f"{work.name}/dap/part-0002", "s3,s4"]], ran()
+    assert not (run / "part-0002/work").exists()
+    # Another chunk size, or a changed sheet, would no longer match the chunks run.
+    result = launch("--chunk-size", "3", str(sheet))
+    assert result.returncode == 2 and "would no longer match" in result.stderr, result
+    assert not runs.exists()
+
+    # Signalled during a chunk that then succeeds, the run stops after it, unfinished.
+    slow = work / "slow.tsv"
+    shutil.copy(sheet, slow)
+    runs.unlink(missing_ok=True)
+    process = subprocess.Popen(
+        [str(ROOT / "scripts/run-pipeline.sh"), "-w", str(workspace), "-R", str(work / "refs"),
+         "--chunk-size", "2", str(slow)],
+        env={**local, "SLOW_RUN": f"{work.name}/slow/part-0001"}, cwd=work,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    wait_for_file(started, timeout=30.0)
+    process.send_signal(signal.SIGTERM)
+    _, errors = process.communicate(timeout=30)
+    assert process.returncode == 143, (process.returncode, errors)
+    assert "Stopped after chunk part-0001" in errors, errors
+    assert [name for name, _ in ran()] == [f"{work.name}/slow/part-0001"], ran()
+    slow_chunks = workspace / work.name / "slow/chunks"
+    assert (slow_chunks / "part-0001.done").exists()
+    assert not (slow_chunks / "part-0002.done").exists()
+
+    # A sheet that fits in a chunk is one ordinary run, as without --chunk-size.
+    small = work / "small.tsv"
+    small.write_text(header + "s1\t-\ns2\t-\n")
+    result = launch("--chunk-size", "2", str(small))
+    assert result.returncode == 0 and ran() == [[f"{work.name}/small", "s1,s2"]], result
+    small_run = workspace / work.name / "small"
+    assert not (small_run / "chunks").exists() and not (small_run / "work").exists()
+    assert (small_run / "resources_2026-12-01_00-00-00.tsv").is_file()
+    assert f"Deleted the work folder {small_run}/work" in result.stdout, result.stdout
+    # Without --chunk-size, as small a sheet runs as one run too, splitting nothing.
+    assert launch(str(small)).returncode == 0 and not (small_run / "chunks").exists()
+    # --no-clean-work keeps the work folder; so does one that Nextflow arguments name, even with
+    # --clean-work; a failed run keeps it.
+    assert launch("--no-clean-work", str(small)).returncode == 0 and (small_run / "work").is_dir()
+    # Relative to the run folder, where Nextflow runs.
+    (small_run / "elsewhere").mkdir()
+    result = launch("--clean-work", str(small), "-w", "elsewhere")
+    assert result.returncode == 0 and (small_run / "elsewhere").is_dir(), result
+    assert "Kept the work folder" in result.stdout, result.stdout
+    assert launch(str(small), FAIL_RUN=f"{work.name}/small").returncode == 1
+    assert (small_run / "work").is_dir()
+    assert launch(str(small)).returncode == 0 and not (small_run / "work").exists()
+    result = launch("--chunk-size", "two", str(small))
+    assert result.returncode == 2 and "whole number" in result.stderr, result
+
+
+def check_chunk_workers(work: Path) -> None:
+    """run-pipeline.sh --worker: workers running at once share a run's chunks, each run once.
+
+    The first worker builds the references while the others wait; a worker resumes its own
+    claim, adopts one whose worker's job is not running, stops alone on a failed chunk, and
+    claims nothing new while scratch is too full.
+    """
+    work.mkdir(parents=True)
+    runs = work / "runs.txt"
+    started = work / "started"
+    # As Nextflow, the stand-in records each run (its name, whether references-only, and the
+    # worker's WORKER variable), takes DELAY seconds, and fails for the runs in FAIL_RUNS. The run
+    # SLOW_RUN waits to be signalled and then exits 143, as a stopped Nextflow does.
+    pixi = f"""#!/bin/sh
+shift 3
+if [ "$1" = python ]; then shift; exec '{sys.executable}' "$@"; fi
+refs=false
+while [ $# -gt 0 ]; do
+    case "$1" in --workspace) w=$2 ;; --run_name) r=$2 ;; --references_only) refs=$2 ;; esac
+    shift
+done
+printf '%s\\t%s\\t%s\\n' "$r" "$refs" "${{WORKER:-}}" >> '{runs}'
+mkdir -p "$w/$r/work"
+sleep "${{DELAY:-0}}"
+case ",${{FAIL_RUNS:-}}," in *,"$r",*) exit 1 ;; esac
+if [ "$r" = "${{SLOW_RUN:-}}" ]; then
+    trap 'kill "$sleeper" 2>/dev/null; exit 143' TERM
+    sleep 30 &
+    sleeper=$!
+    touch '{started}'
+    wait "$sleeper"
+fi
+exit 0
+"""
+    # squeue lists the jobs in SQUEUE ("COMMENT|STATE" lines); lfs reports USED of 100 KB.
+    squeue = '#!/bin/sh\nprintf "%b" "${SQUEUE:-}"\n'
+    lfs = (
+        '#!/bin/sh\nprintf "/scratch/user\\n  %s  100  150  -  1  10  11  -\\n" "${USED:-0}"\n'
+        "echo 'uid 1 is using default block quota setting'\n"
+    )
+    local = host_environment(
+        work / "tools",
+        {"pixi": pixi, "docker": TRUE, "squeue": squeue, "lfs": lfs},
+        GENESIS_POLL_SECONDS="0.2",
+    )
+    workspace = work / "workspace"
+    samples = [f"s{n}" for n in range(1, 6)]
+
+    def sheet(name: str) -> Path:
+        path = work / f"{name}.tsv"
+        path.write_text("sample_id\tcontrol_sample\n" + "".join(f"{s}\t-\n" for s in samples))
+        return path
+
+    def command(path: Path, *arguments: str) -> list[str]:
+        return [str(ROOT / "scripts/run-pipeline.sh"), "-w", str(workspace), "-R",
+                str(work / "refs"), "--chunk-size", "1", *arguments, str(path)]  # fmt: skip
+
+    def launch(path: Path, *arguments: str, **variables: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            command(path, *arguments), env={**local, **variables}, cwd=work,
+            capture_output=True, text=True, timeout=60,
+        )  # fmt: skip
+
+    def ran(name: str) -> list[tuple[str, str, str]]:
+        """The runs of the run named name: (part, references only, worker), in order."""
+        prefix = f"{work.name}/{name}/"
+        if not runs.exists():
+            return []
+        return [
+            (run.removeprefix(prefix), refs, worker)
+            for run, refs, worker in (line.split("\t") for line in runs.read_text().splitlines())
+            if run.startswith(prefix)
+        ]
+
+    def chunks(name: str) -> Path:
+        return workspace / work.name / name / "chunks"
+
+    parts = [f"part-000{n}" for n in range(1, 6)]
+    label = ["--worker-label", "L"]
+
+    # Split first, as submit-pipeline.sh does; then two workers at once share the chunks: one
+    # builds the references, once, while the other waits; each chunk runs exactly once.
+    both = sheet("both")
+    result = launch(both, "--split-only")
+    assert result.returncode == 0 and result.stdout.splitlines()[-1] == "5", result
+    processes = [
+        subprocess.Popen(
+            command(both, "--worker", str(number)),
+            env={**local, "WORKER": str(number), "DELAY": "0.2"},
+            cwd=work,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )  # fmt: skip
+        for number in (1, 2)
+    ]
+    outputs = [process.communicate(timeout=60) for process in processes]
+    assert [process.returncode for process in processes] == [0, 0], outputs
+    references = [run for run in ran("both") if run[0] == "references"]
+    assert len(references) == 1 and references[0][1] == "true", ran("both")
+    chunk_runs = sorted(run[0] for run in ran("both") if run[0] != "references")
+    assert chunk_runs == parts, ran("both")
+    # The worker that did not build the references waited for it, and both ran chunks.
+    builder = references[0][2]
+    waiter = "2" if builder == "1" else "1"
+    assert f"Worker {waiter} waits for worker {builder}" in outputs[int(waiter) - 1][0], outputs
+    assert all((chunks("both") / f"{part}.done").exists() for part in parts)
+    assert (chunks("both") / "references.done").exists()
+    assert any("All 5 chunks of" in output for output, _ in outputs), outputs
+
+    # Stopped during a chunk, worker 3 keeps its claim. Worker 4 leaves it while worker 3's job
+    # runs, runs the rest, and finds nothing left; worker 3 then resumes its own chunk. Each
+    # worker's progress file lists the chunks it finished.
+    own = sheet("own")
+    assert launch(own, "--split-only", *label).returncode == 0
+    process = subprocess.Popen(
+        command(own, "--worker", "3", *label),
+        env={**local, "WORKER": "3", "SLOW_RUN": f"{work.name}/own/part-0001"}, cwd=work,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    wait_for_file(started, timeout=30.0)
+    process.send_signal(signal.SIGTERM)
+    _, errors = process.communicate(timeout=30)
+    assert process.returncode == 143, (process.returncode, errors)
+    assert "Worker 3 stopped during chunk part-0001" in errors, errors
+    assert not (chunks("own") / "part-0001.done").exists()
+    progress = work / "progress-4.txt"
+    result = launch(
+        own, "--worker", "4", *label, WORKER="4", SQUEUE="L-w03|RUNNING\\nother|RUNNING\\n",
+        GENESIS_PROGRESS_FILE=str(progress),
+    )  # fmt: skip
+    assert result.returncode == 0, result
+    assert "no chunk left to claim; 4 of 5 chunks are done" in result.stdout, result.stdout
+    assert progress.read_text().splitlines() == parts[1:], progress.read_text()
+    # run-status.sh shows each chunk, the references run, and the worker jobs (ignoring other
+    # labels that only share a prefix, like L-whole-w01).
+    status = subprocess.run(
+        [str(ROOT / "scripts/run-status.sh"), str(chunks("own").parent)],
+        env={**local, "SQUEUE": "L-w03|PENDING|77\\nL-whole-w01|RUNNING|99\\nother|RUNNING|5\\n"},
+        capture_output=True, text=True,
+    )  # fmt: skip
+    assert status.returncode == 0, status
+    lines = status.stdout.splitlines()
+    assert lines[0].endswith("own: 5 chunks, 5 samples") and lines[1] == "References: done", lines
+    assert lines[2].split() == ["part-0001", "claimed", "worker", "3", "(PENDING", "77)"], lines
+    assert lines[3].split() == ["part-0002", "done", "worker", "4"], lines
+    assert "4 done, 0 failed, 1 claimed, 0 waiting" in lines, lines
+    assert lines[-1].split() == ["L-w03", "PENDING", "job", "77"], lines
+    assert "L-whole-w01" not in status.stdout, status.stdout
+    # Resuming its own claim advances the generation (g1 -> g2) so a racing adopter cannot run it.
+    result = launch(own, "--worker", "3", *label, WORKER="3", SQUEUE="L-w04|PENDING\\n")
+    assert result.returncode == 0 and "All 5 chunks" in result.stdout, result
+    assert ran("own")[-1] == ("part-0001", "false", "3"), ran("own")
+    assert os.readlink(chunks("own") / "part-0001.claim" / "g2") == "3"
+
+    # A chunk claimed by a worker whose job is not running (here, pending after preemption) is
+    # adopted; the worker whose claim it was finds nothing left.
+    adopt = sheet("adopt")
+    assert launch(adopt, "--split-only").returncode == 0
+    started.unlink()
+    process = subprocess.Popen(
+        command(adopt, "--worker", "3", *label),
+        env={**local, "WORKER": "3", "SLOW_RUN": f"{work.name}/adopt/part-0001"}, cwd=work,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    wait_for_file(started, timeout=30.0)
+    process.send_signal(signal.SIGTERM)
+    assert process.wait(timeout=30) == 143
+    result = launch(adopt, "--worker", "4", *label, WORKER="4", SQUEUE="L-w03|PENDING\\n")
+    assert result.returncode == 0 and "All 5 chunks" in result.stdout, result
+    assert "Worker 4 resumes chunk part-0001, claimed by worker 3" in result.stdout, result.stdout
+    assert ran("adopt")[-5] == ("part-0001", "false", "4"), ran("adopt")
+    count = len(ran("adopt"))
+    result = launch(adopt, "--worker", "3", *label, WORKER="3")
+    assert result.returncode == 0 and len(ran("adopt")) == count, (result, ran("adopt"))
+
+    # A failed chunk stops only its worker; others skip it. Prepared again (--split-only), the
+    # run's workers retry it.
+    failing = sheet("failing")
+    assert launch(failing, "--split-only").returncode == 0
+    result = launch(
+        failing, "--worker", "1", *label, WORKER="1", FAIL_RUNS=f"{work.name}/failing/part-0002"
+    )
+    assert result.returncode == 1, result
+    assert "Chunk part-0002 failed (exit status 1); worker 1 stops" in result.stderr, result
+    assert (chunks("failing") / "part-0002.failed").read_text() == "1\n"
+    result = launch(failing, "--worker", "2", *label, WORKER="2")
+    assert result.returncode == 0, result
+    assert "4 of 5 chunks are done" in result.stdout, result.stdout
+    assert "part-0002" not in [run[0] for run in ran("failing") if run[2] == "2"], ran("failing")
+    assert launch(failing, "--split-only").returncode == 0
+    assert not (chunks("failing") / "part-0002.failed").exists()
+    result = launch(failing, "--worker", "2", *label, WORKER="2")
+    assert result.returncode == 0 and "All 5 chunks" in result.stdout, result
+    assert ran("failing")[-1] == ("part-0002", "false", "2"), ran("failing")
+
+    # Once split (--split-only), a worker reuses chunks/plan.tsv without re-running split-sheet.py,
+    # so editing the upstream sheet while workers wait in the queue does not fail them.
+    changed = sheet("changed")
+    assert launch(changed, "--split-only").returncode == 0
+    changed.write_text(changed.read_text() + "extra_sample\n")
+    result = launch(changed, "--worker", "1", *label, WORKER="1")
+    assert result.returncode == 0 and "All 5 chunks" in result.stdout, result
+    assert [run[0] for run in ran("changed") if run[1] == "false"] == parts, ran("changed")
+
+    # A failed references run stops its worker and the others; prepared again, a waiting worker
+    # takes over the lock of the worker whose job is not running.
+    refs = sheet("refs")
+    assert launch(refs, "--split-only").returncode == 0
+    result = launch(refs, "--worker", "1", *label, FAIL_RUNS=f"{work.name}/refs/references")
+    assert result.returncode == 1 and "The references run failed" in result.stderr, result
+    assert ran("refs") == [("references", "true", "")], ran("refs")
+    result = launch(refs, "--worker", "2", *label)
+    assert result.returncode == 1 and "references run" in result.stderr, result
+    assert launch(refs, "--split-only").returncode == 0
+    result = launch(refs, "--worker", "2", *label, WORKER="2", SQUEUE="L-w01|PENDING\\n")
+    assert result.returncode == 0 and "All 5 chunks" in result.stdout, result
+    assert ran("refs")[1] == ("references", "true", "2"), ran("refs")
+
+    # While the lock's worker runs, the others wait for its references run to finish.
+    waiting = sheet("waiting")
+    assert launch(waiting, "--split-only").returncode == 0
+    lock = chunks("waiting") / "references.lock"
+    lock.mkdir()
+    (lock / "g1").symlink_to("1")
+    process = subprocess.Popen(
+        command(waiting, "--worker", "2", *label),
+        env={**local, "WORKER": "2", "SQUEUE": "L-w01|RUNNING\\n"}, cwd=work,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    time.sleep(0.4)
+    assert process.poll() is None and not ran("waiting"), ran("waiting")
+    (chunks("waiting") / "references.done").touch()
+    output, errors = process.communicate(timeout=30)
+    assert process.returncode == 0 and "All 5 chunks" in output, (output, errors)
+    assert "Worker 2 waits for worker 1 to build or check the references" in output, output
+    assert [run[0] for run in ran("waiting")] == parts, ran("waiting")
+
+    # Scratch at least --scratch-limit full: the worker claims nothing and stops with 75, to be
+    # submitted again; signalled while waiting on scratch, it exits 143 (not 75); below it, runs.
+    full = sheet("full")
+    assert launch(full, "--split-only").returncode == 0
+    result = launch(
+        full, "--worker", "1", "--scratch-limit", "80", USED="85",
+        GENESIS_SCRATCH_WAIT_SECONDS="0",
+    )  # fmt: skip
+    assert result.returncode == 75, result
+    assert "Scratch stayed at least 80% full" in result.stderr, result.stderr
+    assert [run[0] for run in ran("full")] == ["references"], ran("full")
+    assert not list(chunks("full").glob("*.claim"))
+    waiter_proc = subprocess.Popen(
+        command(full, "--worker", "1", "--scratch-limit", "80"),
+        env={**local, "USED": "85", "GENESIS_SCRATCH_POLL_SECONDS": "10",
+             "GENESIS_SCRATCH_WAIT_SECONDS": "30"},
+        cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    time.sleep(0.3)
+    waiter_proc.send_signal(signal.SIGTERM)
+    _, waiter_err = waiter_proc.communicate(timeout=30)
+    assert waiter_proc.returncode == 143, (waiter_proc.returncode, waiter_err)
+    assert not list(chunks("full").glob("*.claim"))
+    result = launch(full, "--worker", "1", "--scratch-limit", "80", USED="79")
+    assert result.returncode == 0 and "All 5 chunks" in result.stdout, result
+
+    # Refuses a different --worker-label while jobs with the old label exist.
+    mismatch = sheet("mismatch")
+    assert launch(mismatch, "--split-only", "--worker-label", "OLD").returncode == 0
+    refused_label = launch(
+        mismatch, "--split-only", "--worker-label", "NEW", SQUEUE="OLD-w01|RUNNING\\n"
+    )
+    assert (
+        refused_label.returncode == 2
+        and "already has active worker label OLD" in refused_label.stderr
+    )
+
+    for arguments, message in [
+        (("--worker", "0"), "number from 1"),
+        (("--worker", "x"), "number from 1"),
+        (("--scratch-limit", "101"), "percentage"),
+    ]:
+        refused = launch(both, *arguments)
+        assert refused.returncode == 2 and message in refused.stderr, (arguments, refused)
+
+    # Existing completed outputs under publish_base skip already-finished samples before chunking
+    # (even when the sheet fits in one chunk and work/ was deleted).
+    inc = work / "inc.tsv"
+    inc.write_text(
+        "sample_id\tspecies\tcontrol_sample\ns1\tZea_mays\t-\ns2\tZea_mays\t-\ns3\tZea_mays\t-\n"
+    )
+    persist = work / "persist_inc"
+    for done_id in ("s1", "s2"):
+        out_dir = persist / work.name / "inc" / "output" / "Zea_mays" / done_id
+        out_dir.mkdir(parents=True)
+        (out_dir / f"{done_id}.cpm.bw").write_text("ok\n")
+    res = subprocess.run(
+        [
+            str(ROOT / "scripts/run-pipeline.sh"),
+            "-w", str(workspace),
+            "-P", str(persist),
+            "-R", str(work / "refs"),
+            "--chunk-size", "10",
+            str(inc),
+        ],
+        env=local, cwd=work, capture_output=True, text=True, timeout=60,
+    )  # fmt: skip
+    assert res.returncode == 0, res
+    inc_chunks = workspace / work.name / "inc" / "chunks"
+    assert (inc_chunks / "part-0001.tsv").read_text().splitlines() == [
+        "sample_id\tspecies\tcontrol_sample",
+        "s3\tZea_mays\t-",
+    ]
+    assert (inc_chunks / "part-0001.done").exists()
+    # Once s3 also has completed outputs and a fresh sheet is run, nothing runs.
+    out_s3 = persist / work.name / "inc" / "part-0001" / "output" / "Zea_mays" / "s3"
+    out_s3.mkdir(parents=True)
+    (out_s3 / "s3.cpm.bw").write_text("ok\n")
+    inc_all_done = work / "inc_all_done.tsv"
+    inc_all_done.write_text(inc.read_text())
+    res_done = subprocess.run(
+        [
+            str(ROOT / "scripts/run-pipeline.sh"),
+            "-w", str(workspace),
+            "-P", str(persist),
+            "-R", str(work / "refs"),
+            "-n", f"{work.name}/inc",
+            "--chunk-size", "10",
+            str(inc_all_done),
+        ],
+        env=local, cwd=work, capture_output=True, text=True, timeout=60,
+    )  # fmt: skip
+    assert res_done.returncode == 0, res_done
+    assert len([r for r in ran("inc") if r[0] == "part-0001"]) == 1, ran("inc")
 
 
 def check_submit_pipeline(work: Path) -> None:
@@ -367,8 +826,6 @@ def check_submit_pipeline(work: Path) -> None:
     ]:
         assert option in options(), (option, options())
     assert "squeue --me -n genesis-serial-batch-1" in result.stdout, result.stdout
-    # The job script finds that log under the run's name, unescaped.
-    assert f"log={work}/logs/run%1-" in script.read_text(), script.read_text()
     bad_group = submit(nersc, "-S", "two words", *run)
     assert bad_group.returncode == 2 and "Serial group" in bad_group.stderr, bad_group
 
@@ -385,62 +842,205 @@ def check_submit_pipeline(work: Path) -> None:
     local = submit(host_environment(work / "local", {"docker": TRUE}), str(sheet))
     assert local.returncode == 2 and "needs a Slurm profile" in local.stderr, local
 
-    # A finished run is summarized from the folders Nextflow reported in the job's log; a failed
-    # one is not.
-    publish, task = work / "runs/my sheet", work / "scratch/my sheet/work/ab/cdef1234"
-    reporting_pixi = f"""#!/bin/sh
-mkdir -p '{publish}/trace' '{task}'
-trace='{publish}/trace/execution_trace_2026-11-30_10-05-03.txt'
+    # A run that succeeds is summarized, then its work folder deleted, by run-pipeline.sh in the
+    # job; a failed one keeps its work folder for -resume and is not summarized. With sherlock
+    # and no $OAK, output stays in the run folder.
+    reporting_pixi = """#!/bin/sh
+while [ $# -gt 0 ]; do
+    case "$1" in --workspace) w=$2 ;; --run_name) r=$2 ;; --persist_dir) p=$2 ;; esac
+    shift
+done
+publish="${p:+$p/$r}"
+publish="${publish:-$w/$r}"
+mkdir -p "$publish/trace" "$w/$r/work/ab/cdef1234"
+trace="$publish/trace/execution_trace_2026-11-30_10-05-03.txt"
 printf 'hash\\tnative_id\\tstatus\\trealtime\\t%%cpu\\tpeak_rss\\twchar\\n' > "$trace"
 printf 'ab/cdef12\\t1\\tCOMPLETED\\t1h\\t100%%\\t1 GB\\t1 GB\\n' >> "$trace"
-printf '#SBATCH -c 1\\n#SBATCH --mem 2048M\\n' > '{task}/.command.run'
-echo '  publish_base   : {publish}'
-echo '  workDir        : {task.parent.parent}'
-exit "${{EXIT:-0}}"
+printf '#SBATCH -c 1\\n#SBATCH --mem 2048M\\n' > "$w/$r/work/ab/cdef1234/.command.run"
+echo "  publish_base   : $publish"
+exit "${EXIT:-0}"
 """
     reporting = host_environment(
         work / "reporting", {"sbatch": sbatch, "pixi": reporting_pixi, "apptainer": TRUE}
     )
     assert submit(reporting, "-R", str(work / "refs"), str(sheet)).returncode == 0
     log = work / f"logs/genesis-{work.name}-my sheet-7.out"
+    run_folder = work / "scratch/workspace" / work.name / "my sheet"
+    summary = run_folder / "resources_2026-11-30_10-05-03.tsv"
     for status in (3, 0):
         with log.open("w") as stream:
             job = subprocess.run(
                 ["bash", str(script)],
-                env={**reporting, "SLURM_JOB_ID": "7", "EXIT": str(status)},
+                env={**reporting, "SLURM_JOB_ID": "7", "EXIT": str(status),
+                     "SCRATCH": str(work / "scratch")},
                 cwd=work, stdout=stream, stderr=subprocess.PIPE, text=True,
             )  # fmt: skip
         assert job.returncode == status, job.stderr
         # Named with the trace files' timestamp.
-        summary = publish / "resources_2026-11-30_10-05-03.tsv"
         assert summary.exists() == (status == 0), (status, log.read_text())
+        assert (run_folder / "work").exists() == (status != 0), (status, log.read_text())
     summary_lines = summary.read_text().splitlines()
     assert "cpu-hours\t1.000" in summary_lines and "node-hours\tnan" in summary_lines
+    assert f"Deleted the work folder {run_folder}/work" in log.read_text(), log.read_text()
+
+    # A whole node (-N): the node profile added to the run's, other arguments unchanged, regular
+    # unless -Q says otherwise, 12-hour default walltime for faster backfill, and more warning
+    # before the walltime; no CPU or memory request.
+    result = submit(nersc, "-N", *run)
+    assert result.returncode == 0 and "a whole node" in result.stdout, result
+    for option in [
+        "--qos=regular", "--constraint=cpu", "--nodes=1", "--exclusive", "--no-requeue",
+        "--time=12:00:00", "--signal=B:TERM@300",
+    ]:  # fmt: skip
+        assert option in options(), (option, options())
+    assert not any(option.startswith(("--cpus-per-task", "--mem")) for option in options())
+    # Explicit -T overrides the 12-hour whole-node default; non-node jobs keep the 48-hour default.
+    assert submit(nersc, "-N", "-T", "24:00:00", *run).returncode == 0
+    assert "--time=24:00:00" in options(), options()
+    assert submit(nersc, *run).returncode == 0
+    assert "--time=2-00:00:00" in options(), options()
+    # Re-run default -N so script/options below reflect the default whole-node job.
+    assert submit(nersc, "-N", *run).returncode == 0
+    # Without the backslashes that %q may put before commas.
+    text = script.read_text().replace("\\", "")
+    assert "-p nersc,test,node" in text and "-Xmx8g" in text, text
+    # One resubmission by default.
+    assert "resubmits=${GENESIS_RESUBMITS:-1}" in text, text
+    result = submit(nersc, "-N", "-Q", "preempt", "-p", "nersc", "--chunk-size", "5", str(sheet))
+    assert result.returncode == 0 and "--qos=preempt" in options(), (result, options())
+    text = script.read_text().replace("\\", "")
+    assert "-p nersc,node --chunk-size 5" in text, text
+    # Without -p, the host's profile, with node added.
+    assert submit(nersc, "-N", "-R", str(work / "refs"), str(sheet)).returncode == 0
+    text = script.read_text().replace("\\", "")
+    assert "-p nersc,node -R" in text, text
+    for arguments, message in [
+        (("-N", "-M", "4G"), "drop -C and -M"),
+        (("-N", "-C", "4"), "drop -C and -M"),
+        (("-N", "-Q", "shared"), "QOS of whole nodes"),
+        (("--resubmit", "two"), "whole number"),
+    ]:
+        refused = submit(nersc, *arguments, *run)
+        assert refused.returncode == 2 and message in refused.stderr, (arguments, refused)
+    # Elsewhere, the partition's whole node with all its memory.
+    stand_in(work / "sherlock", "pixi", pixi)
+    assert submit(sherlock, "-N", "-R", str(work / "refs"), str(sheet)).returncode == 0
+    for option in ["--partition=normal", "--nodes=1", "--exclusive", "--mem=0"]:
+        assert option in options(), (option, options())
 
     # Slurm's SIGTERM before the walltime reaches Nextflow, and the job waits for its cleanup.
-    marker, ready = work / "cleaned-up", work / "ready"
+    # Out of time (squeue reports the time left as about Slurm's warning, 2 minutes), the job
+    # submits itself again to resume the run once it ends, passing on one fewer resubmission;
+    # cancelled with more time left, it does not.
+    marker, ready, resubmitted = work / "cleaned-up", work / "ready", work / "resubmitted.txt"
+    # Stopped, the run exits with TERM_STATUS: 143, or 0 for a run that finished meanwhile.
     slow_pixi = (
         "#!/bin/bash\n"
-        f'trap \'kill "$sleeper" 2>/dev/null; sleep 0.25; touch "{marker}"; exit 143\' TERM\n'
+        f'trap \'kill "$sleeper" 2>/dev/null; sleep 0.25; touch "{marker}"; '
+        "exit ${TERM_STATUS:-143}' TERM\n"
         "sleep 30 &\n"
         "sleeper=$!\n"
         f'touch "{ready}"\n'
         'wait "$sleeper"\n'
     )
     stand_in(work / "sherlock", "pixi", slow_pixi)
-    assert submit(sherlock, "-R", str(work / "refs"), str(sheet)).returncode == 0
+    assert submit(sherlock, "--resubmit", "2", "-R", str(work / "refs"), str(sheet)).returncode == 0
+    # No line continuations, which bash 4.4 (Perlmutter's) garbles in the job script's text.
+    assert "\\\n" not in script.read_text(), script.read_text()
+    # squeue reports the time left as LEFT, and the preemption time as PREEMPTED, or N/A.
+    cancelled = work / "cancelled.txt"
+    job_tools = {
+        "squeue": (
+            '#!/bin/sh\ncase "$*" in *PreemptTime*) echo "${PREEMPTED:-N/A}" ;; '
+            '*) echo "$LEFT" ;; esac\n'
+        ),
+        "sbatch": (
+            f'#!/bin/sh\n{{ echo "GENESIS_RESUBMITS=$GENESIS_RESUBMITS"; printf \'%s\\n\' "$@"; }}'
+            f" >> '{resubmitted}'\necho 43\n"
+        ),
+        "scancel": f"#!/bin/sh\necho \"$@\" >> '{cancelled}'\n",
+    }
+    job_environment = host_environment(work / "job-tools", job_tools)
+    job_environment["PATH"] = f"{work / 'job-tools'}:{sherlock['PATH']}"
+    for left, again in (("1:30", True), ("10:00", False), ("1:02:00", False)):
+        marker.unlink(missing_ok=True)
+        ready.unlink(missing_ok=True)
+        resubmitted.unlink(missing_ok=True)
+        job_process = subprocess.Popen(
+            ["bash", str(script)],
+            env={**job_environment, "SCRATCH": str(work / "scratch"), "SLURM_JOB_ID": "7",
+                 "LEFT": left},
+            cwd=work, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )  # fmt: skip
+        wait_for_file(ready)
+        job_process.send_signal(signal.SIGTERM)
+        status = job_process.wait(timeout=30)
+        assert status == 143 and marker.exists(), (left, status, marker.exists())
+        assert resubmitted.exists() == again, left
     ready.unlink(missing_ok=True)
     job_process = subprocess.Popen(
         ["bash", str(script)],
-        env={**sherlock, "SCRATCH": str(work / "scratch")},
-        cwd=work,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+        env={**job_environment, "SCRATCH": str(work / "scratch"), "SLURM_JOB_ID": "7",
+             "LEFT": "1:30"},
+        cwd=work, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+    )  # fmt: skip
     wait_for_file(ready)
     job_process.send_signal(signal.SIGTERM)
-    status = job_process.wait(timeout=30)
-    assert status == 143 and marker.exists(), (status, marker.exists())
+    output, _ = job_process.communicate(timeout=30)
+    assert "submitted job 43 to resume the run" in output, output
+    resubmission = resubmitted.read_text().splitlines()
+    assert resubmission[0] == "GENESIS_RESUBMITS=1", resubmission
+    for option in ["--dependency=afterany:7", "--partition=normal", "--signal=B:TERM@120"]:
+        assert option in resubmission, (option, resubmission)
+    assert resubmission[-1] == str(script), resubmission
+    # The last resubmission allowed submits no more.
+    resubmitted.unlink()
+    ready.unlink(missing_ok=True)
+    job_process = subprocess.Popen(
+        ["bash", str(script)],
+        env={**job_environment, "SCRATCH": str(work / "scratch"), "SLURM_JOB_ID": "8",
+             "LEFT": "1:30", "GENESIS_RESUBMITS": "0"},
+        cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )  # fmt: skip
+    wait_for_file(ready)
+    job_process.send_signal(signal.SIGTERM)
+    assert job_process.wait(timeout=30) == 143 and not resubmitted.exists()
+
+    def preempt(**variables: str) -> tuple[int, str]:
+        """Run the job script, preempted: squeue reports a preemption time and the grace time."""
+        marker.unlink(missing_ok=True)
+        ready.unlink(missing_ok=True)
+        resubmitted.unlink(missing_ok=True)
+        cancelled.unlink(missing_ok=True)
+        process = subprocess.Popen(
+            ["bash", str(script)],
+            env={**job_environment, "SCRATCH": str(work / "scratch"), "SLURM_JOB_ID": "9",
+                 "LEFT": "0:55", "PREEMPTED": "2026-12-17T10:00:00", **variables},
+            cwd=work, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )  # fmt: skip
+        wait_for_file(ready)
+        process.send_signal(signal.SIGTERM)
+        output, _ = process.communicate(timeout=30)
+        return process.returncode, output
+
+    # Preempted, the job submits itself again at once, before the run has stopped, however many
+    # times it was preempted: it passes on the walltime resubmissions left, even none, and the
+    # time left (the grace time) does not have it submit another.
+    status, output = preempt(GENESIS_RESUBMITS="0")
+    assert status == 143 and "Preempted: submitted job 43" in output, (status, output)
+    resubmission = resubmitted.read_text().splitlines()
+    assert resubmission[0] == "GENESIS_RESUBMITS=0", resubmission
+    assert "--dependency=afterany:9" in resubmission, resubmission
+    assert resubmitted.stat().st_mtime <= marker.stat().st_mtime
+    assert not cancelled.exists()
+    status, output = preempt(GENESIS_RESUBMITS="2")
+    resubmissions = [line for line in resubmitted.read_text().splitlines() if "RESUBMITS" in line]
+    assert status == 143 and resubmissions == ["GENESIS_RESUBMITS=2"], (output, resubmissions)
+    # A run that finished meanwhile cancels the job submitted to resume it, which would rerun it.
+    status, output = preempt(TERM_STATUS="0")
+    assert status == 0 and cancelled.read_text().split() == ["43"], (status, output)
+    assert "cancelled job 43" in output, output
+    stand_in(work / "sherlock", "pixi", pixi)
     # The job is named after the sheet's folder and basename, as the run is, so alike-named
     # sheets of different species are told apart; for a URL too.
     (work / "Zea_mays").mkdir()
@@ -451,6 +1051,236 @@ exit "${{EXIT:-0}}"
     ):
         assert submit(nersc, "-p", "nersc,test", "-R", str(work / "refs"), given).returncode == 0
         assert f"--job-name={name}" in options(), (given, options())
+
+
+def check_submit_workers(work: Path) -> None:
+    """submit-pipeline.sh -N splits a long sheet and submits a worker job per chunk, up to
+    --simultaneous-chunks; submitted again, it skips the workers queued and retries failures."""
+    calls, scripts = work / "calls", work / "scripts"
+    calls.mkdir(parents=True)
+    scripts.mkdir()
+    # sbatch records each call's options and script in order.
+    sbatch = (
+        f"#!/bin/sh\nn=$(($(ls '{calls}' | wc -l) + 1))\n"
+        f"printf '%s\\n' \"$@\" > '{calls}/'$n\ncat > '{scripts}/'$n\necho $((100 + n))\n"
+    )
+    # pixi runs split-sheet.py with this Python; squeue lists the comments in SQUEUE.
+    pixi = (
+        "#!/bin/sh\nshift 3\n"
+        f'if [ "$1" = python ]; then shift; exec \'{sys.executable}\' "$@"; fi\n'
+    )
+    tools = {
+        "sbatch": sbatch,
+        "podman-hpc": "#!/bin/sh\nexit 0\n",
+        "pixi": pixi,
+        "sacctmgr": account("m1"),
+        "squeue": '#!/bin/sh\nprintf "%b" "${SQUEUE:-}"\n',
+    }
+    nersc = host_environment(work / "nersc", tools, "perlmutter", CFS=str(work / "cfs"))
+    sheet = work / "long.tsv"
+    sheet.write_text("sample_id\tcontrol_sample\n" + "".join(f"s{n}\t-\n" for n in range(1, 6)))
+    small = work / "small.tsv"
+    small.write_text("sample_id\tcontrol_sample\ns1\t-\ns2\t-\n")
+    logs = work / "logs"
+
+    def submit(*arguments: str, **variables: str) -> subprocess.CompletedProcess[str]:
+        for folder in (calls, scripts):
+            for path in folder.iterdir():
+                path.unlink()
+        return subprocess.run(
+            [str(ROOT / "scripts/submit-pipeline.sh"), "-L", str(logs), *arguments],
+            env={**nersc, "SCRATCH": str(work / "scratch"), **variables}, cwd=work,
+            capture_output=True, text=True,
+        )  # fmt: skip
+
+    def submitted() -> list[tuple[list[str], str]]:
+        return [
+            ((calls / str(n)).read_text().splitlines(), (scripts / str(n)).read_text())
+            for n in range(1, len(list(calls.iterdir())) + 1)
+        ]
+
+    run = ["-p", "nersc", "-R", str(work / "refs"), "--chunk-size", "1"]
+    name = f"genesis-{work.name}-long"
+    chunks = work / "scratch/workspace" / work.name / "long/chunks"
+    result = submit("-N", "--simultaneous-chunks", "3", *run, str(sheet), "-resume")
+    assert result.returncode == 0, result
+    assert "Submitted 3 of 3 workers for 5 remaining of 5 chunks" in result.stdout, result.stdout
+    assert f"run-status.sh {chunks}" in result.stdout, result.stdout
+    assert (chunks / "plan.tsv").exists() and (chunks / "worker-label").read_text() == f"{name}\n"
+    jobs = submitted()
+    assert len(jobs) == 3, jobs
+    for number, (options, script) in enumerate(jobs, start=1):
+        label = f"{name}-w{number:02d}"
+        for option in [
+            f"--job-name={label}", f"--comment={label}", f"--output={logs}/{label}-%j.out",
+            "--qos=regular", "--nodes=1", "--exclusive", "--no-requeue", "--time=12:00:00",
+            "--signal=B:TERM@300",
+        ]:  # fmt: skip
+            assert option in options, (option, options)
+        text = script.replace("\\", "")
+        assert f"--worker {number} --worker-label {name} -p nersc,node" in text, text
+        assert text.rstrip().endswith('exit "$status"') and "worker_job=true" in text, text
+        assert "GENESIS_SIMULTANEOUS_CHUNKS=3" in text, text
+        assert "-resume" in text, text
+    # Submitted again: workers queued or running (by comment) are left alone, and the chunks that
+    # failed are retried.
+    (chunks / "part-0004.failed").write_text("1\n")
+    result = submit(
+        "-N",
+        "--simultaneous-chunks",
+        "3",
+        *run,
+        str(sheet),
+        SQUEUE=f"202|{name}-w02|{name}-w02\\n205|other|other\\n",
+    )
+    assert result.returncode == 0, result
+    assert "Submitted 2 of 3 workers for 5 remaining of 5 chunks" in result.stdout, result.stdout
+    assert "worker 2: already queued or running" in result.stdout, result.stdout
+    names = [
+        next(option for option in options if option.startswith("--job-name="))
+        for options, _ in submitted()
+    ]
+    assert names == [f"--job-name={name}-w01", f"--job-name={name}-w03"], names
+    assert not (chunks / "part-0004.failed").exists()
+    # When only 1 chunk remains, only 1 worker is submitted; when all are done, none is submitted.
+    for n in range(1, 5):
+        (chunks / f"part-000{n}.done").touch()
+    result = submit("-N", "--simultaneous-chunks", "3", *run, str(sheet))
+    assert result.returncode == 0 and len(submitted()) == 1, (result, submitted())
+    assert "Submitted 1 of 1 workers for 1 remaining of 5 chunks" in result.stdout, result.stdout
+    (chunks / "part-0005.done").touch()
+    (chunks / "references.done").touch()
+    result = submit("-N", "--simultaneous-chunks", "3", *run, str(sheet))
+    assert result.returncode == 0 and not submitted(), (result, submitted())
+    assert "All 5 chunks" in result.stdout and "already done" in result.stdout, result.stdout
+    for n in range(1, 6):
+        (chunks / f"part-000{n}.done").unlink()
+    (chunks / "references.done").unlink()
+    # In a whole-node serial group, jobs share --simultaneous-chunks lanes and pick the
+    # least-loaded lanes (so idle lanes start immediately instead of blocking behind busy ones).
+    result = submit(
+        "-N",
+        "-S",
+        "grp",
+        "--simultaneous-chunks",
+        "2",
+        *run,
+        str(sheet),
+        SQUEUE="99|genesis-serial-grp-w01|prev-w01\\n",
+    )
+    assert result.returncode == 0 and "Submitted 2 of 2 workers" in result.stdout, result
+    (opts1, script1), (opts2, script2) = submitted()
+    assert "--job-name=genesis-serial-grp-w02" in opts1 and "--dependency=singleton" in opts1
+    assert "--job-name=genesis-serial-grp-w01" in opts2 and "--dependency=singleton" in opts2
+    assert not any("afterany:99" in o for o in (*opts1, *opts2)), (opts1, opts2)
+    assert "GENESIS_SERIAL_GROUP=grp" in script1 and "GENESIS_SIMULTANEOUS_CHUNKS=2" in script1
+    assert "GENESIS_SLURM_JOB_ID=$job_id" in script1
+    # A sheet in one chunk, or one simultaneous chunk, is one job, which is no worker; in a
+    # whole-node serial group, it takes the least-loaded lane in 1..simultaneous.
+    for arguments in (
+        ["-N", "-p", "nersc", "-R", str(work / "refs"), str(small)],
+        ["-N", "--simultaneous-chunks", "1", *run, str(sheet)],
+    ):
+        result = submit(*arguments)
+        assert result.returncode == 0 and "a whole node" in result.stdout, (arguments, result)
+        ((options, script),) = submitted()
+        assert f"{ROOT}/scripts/run-pipeline.sh --worker" not in script, script
+        assert "worker_job=false" in script, script
+        assert not any(option.startswith("--comment") for option in options), options
+    assert (
+        submit("-N", "-S", "grp", "-p", "nersc", "-R", str(work / "refs"), str(small)).returncode
+        == 0
+    )
+    ((options, script),) = submitted()
+    assert "--job-name=genesis-serial-grp-w01" in options, options
+    assert "GENESIS_SERIAL_GROUP=grp" in script and "GENESIS_SIMULTANEOUS_CHUNKS=10" in script
+    # With lane w01 already busy, a single-chunk -N -S job takes idle lane w02.
+    assert (
+        submit(
+            "-N",
+            "-S",
+            "grp",
+            "--simultaneous-chunks",
+            "2",
+            "-p",
+            "nersc",
+            "-R",
+            str(work / "refs"),
+            str(small),
+            SQUEUE="99|genesis-serial-grp-w01|prev-w01\\n",
+        ).returncode
+        == 0
+    )
+    ((options, script),) = submitted()
+    assert "--job-name=genesis-serial-grp-w02" in options, options
+    assert "GENESIS_SIMULTANEOUS_CHUNKS=2" in script, script
+    for arguments, message in [
+        (("--simultaneous-chunks", "2"), "needs -N"),
+        (("-N", "--simultaneous-chunks", "0"), "number from 1"),
+    ]:
+        refused = submit(*arguments, *run, str(sheet))
+        assert refused.returncode == 2 and message in refused.stderr, (arguments, refused)
+        assert not submitted()
+
+    # The worker's job: stopped because scratch stayed full (75), it submits itself again with
+    # the resubmissions it had, and ends successfully; stopped at the walltime after finishing a
+    # chunk, it submits itself again without using a resubmission.
+    result = submit("-N", "--simultaneous-chunks", "2", *run, str(sheet))
+    assert result.returncode == 0, result
+    ((_, script), _) = submitted()
+    stand_in_run = work / "stand-in-run.sh"
+    wait_ready = work / "wait-ready"
+    stand_in_run.write_text(
+        "#!/bin/bash\n"
+        'if [ -n "${FINISHED:-}" ]; then echo part-0001 >> "$GENESIS_PROGRESS_FILE"; fi\n'
+        'if [ -n "${WAIT:-}" ]; then trap \'kill "$sleeper" 2>/dev/null; exit 143\' TERM; '
+        f'sleep 30 & sleeper=$!; touch "{wait_ready}"; wait "$sleeper"; fi\n'
+        'exit "${EXIT:-0}"\n'
+    )
+    stand_in_run.chmod(0o755)
+    job = work / "job.sh"
+    job.write_text(script.replace(str(ROOT / "scripts/run-pipeline.sh"), str(stand_in_run)))
+    resubmitted = work / "resubmitted.txt"
+    job_tools = {
+        "squeue": '#!/bin/sh\ncase "$*" in *PreemptTime*) echo N/A ;; *) echo "$LEFT" ;; esac\n',
+        "sbatch": (
+            f'#!/bin/sh\n{{ echo "GENESIS_RESUBMITS=$GENESIS_RESUBMITS"; printf \'%s\\n\' "$@"; }}'
+            f" >> '{resubmitted}'\necho 43\n"
+        ),
+    }
+    job_environment = host_environment(work / "job-tools", job_tools)
+
+    def run_job(signalled: bool, **variables: str) -> tuple[int, str]:
+        resubmitted.unlink(missing_ok=True)
+        wait_ready.unlink(missing_ok=True)
+        process = subprocess.Popen(
+            ["bash", str(job)],
+            env={**job_environment, "SLURM_JOB_ID": "7", "LEFT": "1:30", **variables},
+            cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )  # fmt: skip
+        if signalled:
+            wait_for_file(wait_ready)
+            process.send_signal(signal.SIGTERM)
+        output, errors = process.communicate(timeout=30)
+        return process.returncode, output + errors
+
+    status, output = run_job(False, EXIT="75", GENESIS_RESUBMITS="1")
+    assert status == 0 and "Scratch stayed full: submitted job 43" in output, (status, output)
+    lines = resubmitted.read_text().splitlines()
+    assert lines[0] == "GENESIS_RESUBMITS=1" and "--dependency=afterany:7" in lines, lines
+    assert f"--job-name={name}-w01" in lines, lines
+    # Scratch-full resubmission stops once GENESIS_SCRATCH_RESUBMITS reaches 0 with no progress.
+    status, output = run_job(False, EXIT="75", GENESIS_RESUBMITS="1", GENESIS_SCRATCH_RESUBMITS="0")
+    assert status == 75 and not resubmitted.exists(), (status, output)
+    status, output = run_job(
+        False, EXIT="75", FINISHED="1", GENESIS_RESUBMITS="1", GENESIS_SCRATCH_RESUBMITS="0"
+    )
+    assert status == 0 and resubmitted.exists(), (status, output)
+    status, output = run_job(True, WAIT="1", FINISHED="1", GENESIS_RESUBMITS="0")
+    assert status == 143 and "Out of time: submitted job 43" in output, (status, output)
+    assert resubmitted.read_text().splitlines()[0] == "GENESIS_RESUBMITS=0"
+    status, output = run_job(True, WAIT="1", GENESIS_RESUBMITS="0")
+    assert status == 143 and not resubmitted.exists(), (status, output)
 
 
 def check_submit_series(work: Path) -> None:
@@ -514,15 +1344,52 @@ def check_submit_series(work: Path) -> None:
             assert option in options, (option, options)
         assert f"--workflow {workflow}" in script and "-R /refs" in script, script
     assert "Zea_mays/rna.tsv" in runs[0][1] and "tss\\ sheet.tsv" in runs[1][1], runs
+    manifest = work / "logs" / "series-my-series.tsv"
+    assert manifest.is_file(), manifest
+    manifest_text = manifest.read_text()
+    assert "# genesis-series-manifest\tv1" in manifest_text, manifest_text
+    assert "# group\tmy-series" in manifest_text, manifest_text
+    assert f"# log_dir\t{logs}" in manifest_text, manifest_text
+    assert "rna-seq\t" in manifest_text and "\tZea_mays/rna\tgenesis-Zea_mays-rna" in manifest_text
+    assert "tss-seq\t" in manifest_text and f"\t{work.name}/tss sheet\t" in manifest_text
+    assert "pixi run series-status my-series --watch" in result.stdout, result.stdout
 
-    # -S names the group.
+    # -S names the group, and submitting another run into the same group appends to the manifest.
     result = series("rna-seq\tZea_mays/rna.tsv\n", "-S", "maize", "my-series.tsv", "-L", logs)
     assert result.returncode == 0, result
     assert "--job-name=genesis-serial-maize" in submitted()[0][0], submitted()
+    result = series("tss-seq\ttss sheet.tsv\n", "-S", "maize", "my-series.tsv", "-L", logs)
+    assert result.returncode == 0, result
+    maize_manifest = (work / "logs" / "series-maize.tsv").read_text()
+    assert "Zea_mays/rna" in maize_manifest and f"{work.name}/tss sheet" in maize_manifest
 
-    # A dry run checks and prints, and queues nothing.
-    result = series(text, "--dry-run", "my-series.tsv")
+    # Options passed after -- (-w, -P, -L) are still captured for the series manifest.
+    after_dash_logs = work / "after-dash-logs"
+    after_dash_ws = work / "after-dash-ws"
+    after_dash_persist = work / "after-dash-persist"
+    result = series(
+        "rna-seq\tZea_mays/rna.tsv\n",
+        "-S",
+        "afterdash",
+        "my-series.tsv",
+        "-L",
+        str(after_dash_logs),
+        "--",
+        "-w",
+        str(after_dash_ws),
+        "-P",
+        str(after_dash_persist),
+    )
+    assert result.returncode == 0, result
+    after_dash_manifest = (after_dash_logs / "series-afterdash.tsv").read_text()
+    assert f"# workspace\t{after_dash_ws}" in after_dash_manifest, after_dash_manifest
+    assert f"# persist_dir\t{after_dash_persist}" in after_dash_manifest, after_dash_manifest
+
+    # A dry run checks and prints, queues nothing, and writes no manifest.
+    dry_logs = work / "dry-logs"
+    result = series(text, "--dry-run", "my-series.tsv", "-L", str(dry_logs))
     assert result.returncode == 0 and not submitted(), result
+    assert not dry_logs.exists(), dry_logs
     assert result.stdout.count("submit-pipeline.sh -S my-series") == 2, result.stdout
 
     # Every problem is reported, with its line, and nothing is queued.
@@ -550,10 +1417,530 @@ def check_submit_series(work: Path) -> None:
     result = series("# nothing yet\n", "my-series.tsv")
     assert result.returncode == 2 and "No runs" in result.stderr, result
 
-    # A failed submission stops the series and says which runs are queued.
-    result = series(text, "my-series.tsv", "-L", logs, FAIL_AT="2")
+    # A failed submission stops the series, says which runs are queued, and records only those.
+    partial_logs = work / "partial-logs"
+    result = series(text, "my-series.tsv", "-L", str(partial_logs), FAIL_AT="2")
     assert result.returncode == 1 and len(submitted()) == 1, result
     assert "Submitting run 2 of 2 failed; runs 1 to 1 are queued" in result.stderr, result.stderr
+    partial_manifest = (partial_logs / "series-my-series.tsv").read_text()
+    assert "Zea_mays/rna" in partial_manifest and "tss sheet" not in partial_manifest
+
+    # With -N, submit-series spreads multi-chunk workers and single-chunk runs across all
+    # --simultaneous-chunks lanes so up to K nodes run concurrently across the series.
+    pixi_py = (
+        f"#!/bin/sh\n"
+        f'while [ $# -gt 0 ] && [ "$1" != python ]; do shift; done\n'
+        f'if [ "${{1:-}}" = python ]; then shift; exec "{sys.executable}" "$@"; fi\n'
+        f"exit 0\n"
+    )
+    nersc_env = host_environment(
+        work / "nersc-series-tools",
+        {"sbatch": sbatch, "pixi": pixi_py, "podman-hpc": TRUE, "sacctmgr": account("gen0035")},
+        "perlmutter",
+        CFS=str(work / "cfs"),
+        SCRATCH=str(work / "scratch"),
+    )
+    pool_dir = work / "pool-sheets"
+    pool_dir.mkdir()
+    (pool_dir / "two.tsv").write_text("sample_id\nS1\nS2\n")
+    (pool_dir / "three.tsv").write_text("sample_id\nS1\nS2\nS3\n")
+    (pool_dir / "one-a.tsv").write_text("sample_id\nS1\n")
+    (pool_dir / "one-b.tsv").write_text("sample_id\nS1\n")
+    pool_series = work / "pool.tsv"
+    pool_series.write_text(
+        "workflow\tsample_sheet\n"
+        f"rna-seq\t{pool_dir / 'two.tsv'}\n"
+        f"dap-seq\t{pool_dir / 'three.tsv'}\n"
+        f"atac-seq\t{pool_dir / 'one-a.tsv'}\n"
+        f"tss-seq\t{pool_dir / 'one-b.tsv'}\n"
+    )
+    for folder in (calls, scripts):
+        for path in folder.iterdir():
+            path.unlink()
+    pool_logs = work / "pool-logs"
+    pool_run = subprocess.run(
+        [
+            str(ROOT / "scripts/submit-series.sh"),
+            str(pool_series),
+            "-N",
+            "--simultaneous-chunks",
+            "4",
+            "-L",
+            str(pool_logs),
+            "--chunk-size",
+            "1",
+        ],
+        env=nersc_env,
+        cwd=work,
+        capture_output=True,
+        text=True,
+    )
+    assert pool_run.returncode == 0, pool_run
+    pool_jobs = submitted()
+    assert len(pool_jobs) == 7, pool_jobs
+    lanes = [
+        next(opt.split("=", 1)[1] for opt in opts if opt.startswith("--job-name="))
+        for opts, _ in pool_jobs
+    ]
+    assert lanes == [
+        "genesis-serial-pool-w01",
+        "genesis-serial-pool-w02",
+        "genesis-serial-pool-w03",
+        "genesis-serial-pool-w04",
+        "genesis-serial-pool-w01",
+        "genesis-serial-pool-w02",
+        "genesis-serial-pool-w03",
+    ], lanes
+    for opts, script in pool_jobs:
+        assert "--dependency=singleton" in opts, opts
+        assert not any("afterany:" in opt for opt in opts), opts
+        assert "GENESIS_SERIAL_GROUP=pool" in script, script
+        assert "GENESIS_SIMULTANEOUS_CHUNKS=4" in script, script
+
+
+def check_shared_ref_lock(work: Path) -> None:
+    """Whole-node serial runs serialize --references_only via $references/.genesis-ref-build.lock
+    and share one GENESIS_DOWNLOAD_LOCK_DIR per serial group."""
+    work.mkdir(parents=True)
+    refs = work / "refs"
+    workspace = work / "workspace"
+    events = work / "events"
+    events.mkdir()
+    sheet_a = work / "a.tsv"
+    sheet_b = work / "b.tsv"
+    sheet_a.write_text("sample_id\nA1\n")
+    sheet_b.write_text("sample_id\nB1\n")
+
+    # Stand-in pixi runs real python for split-sheet.py and records Nextflow runs.
+    pixi_standin = f"""#!/bin/bash
+set -euo pipefail
+args=("$@")
+for ((i = 0; i < ${{#args[@]}}; i++)); do
+    if [ "${{args[i]}}" = "python" ]; then
+        exec "{sys.executable}" "${{args[@]:i+1}}"
+    fi
+done
+ref_only=false
+run_name=""
+prev=""
+for arg in "$@"; do
+    if [ "$arg" = "--references_only" ]; then ref_only=true; fi
+    if [ "$prev" = "--run_name" ]; then run_name="$arg"; fi
+    prev="$arg"
+done
+printf '%s\\t%s\\n' "$run_name" "$ref_only" >> '{events}/runs.txt'
+printf '%s\\n' "${{GENESIS_DOWNLOAD_LOCK_DIR:-}}" >> '{events}/lockdirs.txt'
+if $ref_only; then
+    tag=$(printf '%s' "$run_name" | tr '/' '_')
+    touch "{events}/$tag.active"
+    active=("{events}"/*.active)
+    printf '%d\\n' "${{#active[@]}}" >> '{events}/ref_concurrency.txt'
+    sleep 0.25
+    rm -f "{events}/$tag.active"
+fi
+"""
+    env = host_environment(
+        work / "tools",
+        {"pixi": pixi_standin, "docker": TRUE},
+        GENESIS_SERIAL_GROUP="grp",
+        GENESIS_REF_LOCK_POLL_SECONDS="0.05",
+    )
+    # Plant a stale lock owned by a dead PID to verify takeover recovery.
+    stale_lock = refs / ".genesis-ref-build.lock"
+    stale_lock.mkdir(parents=True)
+    (stale_lock / "g1").symlink_to("pid:999999")
+
+    procs = [
+        subprocess.Popen(
+            [
+                str(ROOT / "scripts/run-pipeline.sh"),
+                "-p",
+                "local,docker,node",
+                "-w",
+                str(workspace),
+                "-R",
+                str(refs),
+                "--workflow",
+                "atac-seq",
+                str(sheet),
+            ],
+            env=env,
+            cwd=work,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for sheet in (sheet_a, sheet_b)
+    ]
+    for proc in procs:
+        out, err = proc.communicate(timeout=30)
+        assert proc.returncode == 0, (proc.returncode, out, err)
+
+    seen_concurrency = [
+        int(line) for line in (events / "ref_concurrency.txt").read_text().splitlines()
+    ]
+    assert len(seen_concurrency) == 2 and max(seen_concurrency) == 1, seen_concurrency
+    expected_lock_dir = str(workspace / ".series-download-locks/grp")
+    lock_dirs = set((events / "lockdirs.txt").read_text().splitlines())
+    assert lock_dirs == {expected_lock_dir}, lock_dirs
+    assert Path(expected_lock_dir).is_dir()
+
+    # A chunked worker in a whole-node serial group runs --references_only once for the whole run
+    # and never launches a nested .../part-NNNN/references pre-step.
+    (events / "runs.txt").unlink()
+    chunked = work / "chunked.tsv"
+    chunked.write_text("sample_id\nC1\nC2\n")
+    for extra in (["--split-only"], ["--worker", "1"]):
+        res = subprocess.run(
+            [
+                str(ROOT / "scripts/run-pipeline.sh"),
+                "-p",
+                "local,docker,node",
+                "-w",
+                str(workspace),
+                "-R",
+                str(refs),
+                "--workflow",
+                "atac-seq",
+                "--chunk-size",
+                "1",
+                *extra,
+                str(chunked),
+            ],
+            env=env,
+            cwd=work,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, (extra, res.stdout, res.stderr)
+    recorded = [tuple(line.split("\t")) for line in (events / "runs.txt").read_text().splitlines()]
+    assert recorded == [
+        (f"{work.name}/chunked/references", "true"),
+        (f"{work.name}/chunked/part-0001", "false"),
+        (f"{work.name}/chunked/part-0002", "false"),
+    ], recorded
+
+    # Stale slurm:<jid> lock where squeue exits 1 with "Invalid job id specified" is taken over.
+    stale_refs = work / "refs-slurm-stale"
+    slurm_lock = stale_refs / ".genesis-ref-build.lock"
+    slurm_lock.mkdir(parents=True)
+    (slurm_lock / "g1").symlink_to("slurm:999999")
+    squeue_invalid = (
+        "#!/bin/sh\necho 'slurm_load_jobs error: Invalid job id specified' >&2\nexit 1\n"
+    )
+    slurm_env = host_environment(
+        work / "tools-slurm-stale",
+        {"pixi": pixi_standin, "docker": TRUE, "squeue": squeue_invalid},
+        GENESIS_SERIAL_GROUP="grp",
+        GENESIS_REF_LOCK_POLL_SECONDS="0.05",
+    )
+    stale_res = subprocess.run(
+        [
+            str(ROOT / "scripts/run-pipeline.sh"),
+            "-p",
+            "local,docker,node",
+            "-w",
+            str(workspace),
+            "-R",
+            str(stale_refs),
+            "--workflow",
+            "atac-seq",
+            str(sheet_a),
+        ],
+        env=slurm_env,
+        cwd=work,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert stale_res.returncode == 0, (stale_res.stdout, stale_res.stderr)
+    assert (slurm_lock / "g2").is_symlink() and os.readlink(slurm_lock / "g3") == "free"
+
+
+def check_series_status(work: Path) -> None:
+    """series-status.py combines chunks, sample counts, squeue, lfs quota and worker logs."""
+    workspace = work / "workspace"
+    persist = work / "persist"
+    logs = work / "logs"
+    sheets = work / "Arabidopsis_thaliana"
+    for folder in (workspace, persist, logs, sheets):
+        folder.mkdir(parents=True)
+
+    # 1. Chunked rna-seq run: 10 skipped + 3 chunks (done, running with 1/2 outputs, failed).
+    rna_sheet = sheets / "rna.tsv"
+    rna_sheet.write_text("sample_id\tspecies\n")
+    rna_chunks = workspace / "Arabidopsis_thaliana/rna/chunks"
+    rna_chunks.mkdir(parents=True)
+    (rna_chunks / "plan.tsv").write_text(
+        "source\trna.tsv\nsha256\tabc\nchunk_size\t2\nchunks\t3\n"
+        "first_part\t1\nlast_part\t3\nsamples\t5\nskipped\t10\n"
+    )
+    (rna_chunks / "worker-label").write_text("genesis-Arabidopsis_thaliana-rna\n")
+    (rna_chunks / "references.done").touch()
+    (rna_chunks / "part-0001.tsv").write_text(
+        "sample_id\tspecies\nR1\tArabidopsis_thaliana\nR2\tArabidopsis_thaliana\n"
+    )
+    (rna_chunks / "part-0001.done").touch()
+    (rna_chunks / "part-0002.tsv").write_text(
+        "sample_id\tspecies\nR3\tArabidopsis_thaliana\nR4\tArabidopsis_thaliana\n"
+    )
+    (rna_chunks / "part-0002.claim").mkdir()
+    (rna_chunks / "part-0002.claim/g1").symlink_to("2")
+    r3_out = persist / "Arabidopsis_thaliana/rna/part-0002/output/Arabidopsis_thaliana/R3"
+    (r3_out / "qc").mkdir(parents=True)
+    (r3_out / "qc/R3.rna_qc_mqc.tsv").write_text("ok\n")
+    (r3_out / "R3.bw").write_text("bw\n")
+    (rna_chunks / "part-0003.tsv").write_text("sample_id\tspecies\nR5\tArabidopsis_thaliana\n")
+    (rna_chunks / "part-0003.claim").mkdir()
+    (rna_chunks / "part-0003.claim/g1").symlink_to("1")
+    (rna_chunks / "part-0003.failed").write_text("1\n")
+
+    (logs / "genesis-Arabidopsis_thaliana-rna-w02-201.out").write_text(
+        "Nextflow manager: job 201 on nid001\n"
+        "Worker 2: chunk part-0002, 2 of 3: Arabidopsis_thaliana/rna/part-0002\n"
+        "[aa/111111] Submitted process > DOWNLOAD_SRA (R3)\n"
+        "[aa/222222] Submitted process > DOWNLOAD_SRA (R4)\n"
+        "[bb/333333] Submitted process > RNA_ALIGN (R3)\n"
+    )
+    (logs / "genesis-Arabidopsis_thaliana-rna-w01-200.out").write_text(
+        "Worker 1: chunk part-0003, 3 of 3: Arabidopsis_thaliana/rna/part-0003\n"
+        "ERROR ~ Error executing process > 'DOWNLOAD_SRA (R5)'\n"
+        "Work dir:\n"
+        "  /pscratch/work/97/2367f473b2a85656bce982d7f45ee7\n"
+        "PIPELINE FAILED  (demo)\n"
+        "Chunk part-0003 failed (exit status 1); worker 1 stops.\n"
+    )
+
+    # 2. Completed single-chunk atac-seq run (2/2 samples with QC outputs).
+    atac_sheet = sheets / "atac.tsv"
+    atac_sheet.write_text(
+        "sample_id\tspecies\nA1\tArabidopsis_thaliana\nA2\tArabidopsis_thaliana\n"
+    )
+    for sample in ("A1", "A2"):
+        qc = persist / f"Arabidopsis_thaliana/atac/output/Arabidopsis_thaliana/{sample}/qc"
+        qc.mkdir(parents=True)
+        (qc / f"{sample}.atac_qc_mqc.tsv").write_text("ok\n")
+
+    # 3. Pending single-chunk tss-seq run (remote URL, not yet started).
+    tss_url = "https://example.org/Arabidopsis_thaliana/tss.tsv"
+
+    # 4. Failed single-chunk dap-seq run (local sheet, 0/1 samples, failure log).
+    dap_sheet = sheets / "dap.tsv"
+    dap_sheet.write_text("sample_id\tspecies\tcontrol_sample\nD1\tArabidopsis_thaliana\t-\n")
+    (logs / "genesis-Arabidopsis_thaliana-dap-205.out").write_text(
+        "ERROR ~ Error executing process > 'ALIGN (D1)'\n"
+        "Work dir:\n"
+        "  /pscratch/work/cd/ef0123456789abcdef\n"
+        "PIPELINE FAILED  (demo)\n"
+    )
+
+    # Series TSV and matching manifest.
+    series_tsv = work / "demo.tsv"
+    series_tsv.write_text(
+        "workflow\tsample_sheet\n"
+        f"rna-seq\t{rna_sheet}\n"
+        f"atac-seq\t{atac_sheet}\n"
+        f"tss-seq\t{tss_url}\n"
+        f"dap-seq\t{dap_sheet}\n"
+    )
+    (logs / "series-demo.tsv").write_text(
+        "# genesis-series-manifest\tv1\n"
+        "# group\tdemo\n"
+        f"# series_file\t{series_tsv}\n"
+        "# submitted_at\t2026-12-21T08:00:00-0800\n"
+        f"# workspace\t{workspace}\n"
+        f"# persist_dir\t{persist}\n"
+        f"# log_dir\t{logs}\n"
+        "workflow\tsample_sheet\trun_name\tjob_name\n"
+        f"rna-seq\t{rna_sheet}\tArabidopsis_thaliana/rna\tgenesis-Arabidopsis_thaliana-rna\n"
+        f"atac-seq\t{atac_sheet}\tArabidopsis_thaliana/atac\tgenesis-Arabidopsis_thaliana-atac\n"
+        f"tss-seq\t{tss_url}\tArabidopsis_thaliana/tss\tgenesis-Arabidopsis_thaliana-tss\n"
+        f"dap-seq\t{dap_sheet}\tArabidopsis_thaliana/dap\tgenesis-Arabidopsis_thaliana-dap\n"
+    )
+
+    squeue_lines = "\n".join(
+        [
+            "201|genesis-serial-demo-w02|genesis-Arabidopsis_thaliana-rna-w02|RUNNING|0:35:00|12:00:00|nid001|None|(null)",
+            "202|genesis-serial-demo-w01|genesis-Arabidopsis_thaliana-tss|PENDING|0:00|12:00:00||Dependency|singleton(unfulfilled)",
+            "209|genesis-serial-demo-w03|genesis-other-run|PENDING|0:00|12:00:00||Priority|(null)",
+        ]
+    )
+    squeue_bin = f"#!/bin/sh\ncat <<'EOF'\n{squeue_lines}\nEOF\n"
+    lfs_bin = (
+        "#!/bin/sh\n"
+        "printf 'Disk quotas for usr test (uid 1):\\n'\n"
+        "printf '  /pscratch  400  1000  1200  -  25  100  120  -\\n'\n"
+    )
+    env = host_environment(
+        work / "tools",
+        {"squeue": squeue_bin, "lfs": lfs_bin},
+        USER="test",
+    )
+
+    # By serial group name (JSON mode verifies every parsed field).
+    json_run = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/series-status.py"), "-L", str(logs), "--json", "demo"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    data = json.loads(json_run.stdout)
+    assert data["group"] == "demo" and data["squeue_ok"] is True, data
+    assert data["scratch"] == {"space_percent": 40, "inode_percent": 25}, data["scratch"]
+    assert len(data["extra_jobs"]) == 1 and data["extra_jobs"][0]["job_id"] == "209"
+    runs_by_name = {run["entry"]["run_name"]: run for run in data["runs"]}
+    rna = runs_by_name["Arabidopsis_thaliana/rna"]
+    assert rna["state"] == "RUNNING*", rna
+    assert rna["samples_done"] == 13 and rna["samples_total"] == 15, rna
+    assert len(rna["active_workers"]) == 1, rna
+    worker = rna["active_workers"][0]
+    assert worker["chunk"] == "part-0002", worker
+    assert "DOWNLOAD_SRA 2" in worker["activity"] and "RNA_ALIGN 1" in worker["activity"], worker
+    assert len(rna["failures"]) == 1 and rna["failures"][0]["work_hash"] == "97/2367f4", rna
+    assert "DOWNLOAD_SRA (R5)" in rna["failures"][0]["summary"], rna
+
+    atac = runs_by_name["Arabidopsis_thaliana/atac"]
+    assert atac["state"] == "DONE" and atac["samples_done"] == 2 and atac["samples_total"] == 2
+    tss = runs_by_name["Arabidopsis_thaliana/tss"]
+    assert tss["state"] == "PENDING" and tss["samples_total"] is None
+    dap = runs_by_name["Arabidopsis_thaliana/dap"]
+    assert dap["state"] == "FAILED" and dap["samples_done"] == 0 and dap["samples_total"] == 1
+    assert len(dap["failures"]) == 1 and dap["failures"][0]["work_hash"] == "cd/ef0123", dap
+
+    # By series TSV path (human-readable dashboard).
+    table_run = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts/series-status.py"),
+            "-w",
+            str(workspace),
+            "-P",
+            str(persist),
+            "-L",
+            str(logs),
+            str(series_tsv),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    out = table_run.stdout
+    for expected in [
+        "Series: demo",
+        "1 node active",
+        "Scratch: 40% space, 25% inodes",
+        "RUNNING*",
+        "1/3 (1r 1f)",
+        "13/15",
+        "2/2",
+        "202 (Dep, 12h)",
+        "Active workers:",
+        "part-0002",
+        "Failures (2):",
+        "DOWNLOAD_SRA (R5)",
+        "97/2367f4",
+        "ALIGN (D1)",
+        "cd/ef0123",
+        "Other jobs in serial group demo:",
+    ]:
+        assert expected in out, (expected, out)
+
+    # --no-samples skips scanning outputs; missing squeue degrades gracefully.
+    no_squeue_env = host_environment(work / "tools-empty", {}, USER="test")
+    no_samples_run = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts/series-status.py"),
+            "-L",
+            str(logs),
+            "--no-samples",
+            "demo",
+        ],
+        env=no_squeue_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "squeue unavailable" in no_samples_run.stdout, no_samples_run.stdout
+    assert "13/15" not in no_samples_run.stdout, no_samples_run.stdout
+
+    # Unknown target fails cleanly with exit 2.
+    missing = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/series-status.py"), "-L", str(logs), "nope"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing.returncode == 2 and "Series target not found" in missing.stderr, missing
+
+    # Regression checks:
+    # - Extended plan with total_samples does not double-count samples from finished parts.
+    # - Single-chunk -N -S log with /references/output PIPELINE SUCCEEDED + 0/1 samples is not DONE.
+    # - Sibling log prefix (genesis-Sp-refcheck-extra-999.out) does not match genesis-Sp-refcheck.
+    # - Missing squeue reports claimed chunks as UNKNOWN rather than PARTIAL/orphaned.
+    reg_chunks = workspace / "Arabidopsis_thaliana/ext/chunks"
+    reg_chunks.mkdir(parents=True)
+    (reg_chunks / "plan.tsv").write_text(
+        "source\text.tsv\nsha256\txyz\nchunk_size\t2\nchunks\t2\n"
+        "first_part\t1\nlast_part\t2\nparts\tpart-0001.tsv,part-0002.tsv\n"
+        "samples\t1\ntotal_samples\t3\nskipped\t2\n"
+    )
+    (reg_chunks / "worker-label").write_text("genesis-Arabidopsis_thaliana-ext\n")
+    (reg_chunks / "references.done").touch()
+    (reg_chunks / "part-0001.tsv").write_text(
+        "sample_id\tspecies\nE1\tArabidopsis_thaliana\nE2\tArabidopsis_thaliana\n"
+    )
+    (reg_chunks / "part-0001.done").touch()
+    (reg_chunks / "part-0002.tsv").write_text("sample_id\tspecies\nE3\tArabidopsis_thaliana\n")
+    (reg_chunks / "part-0002.claim").mkdir()
+    (reg_chunks / "part-0002.claim/g1").symlink_to("1")
+
+    refcheck_sheet = sheets / "refcheck.tsv"
+    refcheck_sheet.write_text("sample_id\tspecies\nRC1\tArabidopsis_thaliana\n")
+    # Log only succeeded on /references/output, never finished the main run.
+    (logs / "genesis-Arabidopsis_thaliana-refcheck-301.out").write_text(
+        "PIPELINE SUCCEEDED  (refs)\n"
+        "  output: /pscratch/Arabidopsis_thaliana/refcheck/references/output\n"
+    )
+    # Sibling prefix log that failed must NOT match genesis-Arabidopsis_thaliana-refcheck.
+    (logs / "genesis-Arabidopsis_thaliana-refcheck-extra-999.out").write_text(
+        "ERROR ~ Error executing process > 'OTHER'\nPIPELINE FAILED  (sibling)\n"
+    )
+
+    ext_sheet = sheets / "ext.tsv"
+    reg_manifest = logs / "series-reg.tsv"
+    reg_manifest.write_text(
+        "# genesis-series-manifest\tv1\n"
+        "# group\treg\n"
+        f"# workspace\t{workspace}\n"
+        f"# persist_dir\t{persist}\n"
+        f"# log_dir\t{logs}\n"
+        "workflow\tsample_sheet\trun_name\tjob_name\n"
+        f"rna-seq\t{ext_sheet}\tArabidopsis_thaliana/ext\tgenesis-Arabidopsis_thaliana-ext\n"
+        f"atac-seq\t{refcheck_sheet}\tArabidopsis_thaliana/refcheck"
+        "\tgenesis-Arabidopsis_thaliana-refcheck\n"
+    )
+    reg_run = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/series-status.py"), "-L", str(logs), "--json", "reg"],
+        env=no_squeue_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    reg_data = json.loads(reg_run.stdout)
+    reg_by_name = {r["entry"]["run_name"]: r for r in reg_data["runs"]}
+    ext = reg_by_name["Arabidopsis_thaliana/ext"]
+    assert ext["samples_done"] == 2 and ext["samples_total"] == 3, ext
+    assert ext["state"] == "UNKNOWN", ext
+    assert ext["chunks"][1]["state"] == "claimed", ext["chunks"]
+    refcheck = reg_by_name["Arabidopsis_thaliana/refcheck"]
+    assert refcheck["state"] == "UNKNOWN", refcheck
+    assert not refcheck["failures"], refcheck
 
 
 def check_shim_descriptors(work: Path, shim: Path) -> None:
@@ -613,7 +2000,8 @@ def check_resource_summary(work: Path) -> None:
     )
     for task, script in {
         "ab/cdef1234": "#SBATCH -c 2\n#SBATCH --mem 4096M\n#SBATCH --qos=shared --mem=8192M\n",
-        "12/3456789a": "podman run -i --cpu-shares 4096 --memory 2048m image bash\n",
+        # A Slurm task requesting neither CPUs nor memory, so limited by its container's.
+        "12/3456789a": "#SBATCH -J nf-B\npodman run -i --cpu-shares 4096 --memory 2048m image\n",
     }.items():
         (scratch / task).mkdir(parents=True)
         (scratch / task / ".command.run").write_text(script)
@@ -693,6 +2081,39 @@ def check_resource_summary(work: Path) -> None:
         "gb-written": "1.000", "avg-%cpu": "70.000", "avg-%mem": "25.000",
     }, local_values  # fmt: skip
 
+    # Tasks that ran on the manager's node (submit-pipeline.sh -N): local tasks, whose native_id
+    # is a process ID, not a job's. The run's Nextflow runs, from the run folder's history, took
+    # 1.5 h and 30 min (one killed before recording its duration), at the manager job's billing
+    # of a whole node.
+    node, node_work = work / "runs/node", work / "workspace/node/work"
+    (node / "trace").mkdir(parents=True)
+    shutil.copy(local / "trace/execution_trace_2026-11-03_00-00-00.txt", node / "trace")
+    shutil.copytree(local_work, node_work)
+    (node_work.parent / ".nextflow").mkdir()
+    (node_work.parent / ".nextflow/history").write_text(
+        "2026-11-03 00:00:00\t1h 30m\tgreat_run\tERR\tabc\tsession\tnextflow run\n"
+        "2026-11-03 02:00:00\t-\tkilled_run\t-\tabc\tsession\tnextflow run\n"
+        "2026-11-03 03:00:00\t30m\tlast_run\tOK\tabc\tsession\tnextflow run\n"
+    )
+    (home / "logs/genesis/genesis-node-901.out").write_text(
+        f"Nextflow manager: job 901 on nid000002\n  publish_base   : {node}\n"
+    )
+    whole_node = '#!/bin/sh\nwhile [ "$1" != -j ]; do shift; done\n'
+    whole_node += "case \"$2\" in 901) echo '7200|billing=256,cpu=256' ;; *) exit 1 ;; esac\n"
+
+    def node_hours(tools: dict[str, str]) -> str:
+        run = subprocess.run(
+            [str(ROOT / "scripts/summarize-resources.sh"), str(node), str(node_work)],
+            env=host_environment(work / f"tools-node-{len(tools)}", tools, HOME=str(home)),
+            capture_output=True, text=True,
+        )  # fmt: skip
+        assert run.returncode == 0, run.stderr
+        lines = (node / "resources_2026-11-03_00-00-00.tsv").read_text().splitlines()
+        return dict(line.split("\t") for line in lines)["node-hours"]
+
+    assert node_hours({"sacct": whole_node}) == "2.000"
+    assert node_hours({}) == "nan"
+
     # Without WORK_DIR, the work folder is WORKSPACE/FOLDER/NAME/work for PERSIST_DIR/FOLDER/NAME
     # (the default run names), or else WORKSPACE/NAME/work (e.g. -n NAME). WORKSPACE is
     # $SCRATCH/workspace here.
@@ -738,8 +2159,11 @@ def check_profile(profile: str, executor: str, runtime: str) -> None:
     assert f"process.executor = '{executor}'" in output
     assert f"{runtime}.enabled = true" in output
     if profile == "nersc":
-        assert "executor.queueSize = 500" in output
-        assert "executor.pollInterval = '5 min'" in output
+        # Slurm's only, so that they do not slow a local executor (the node profile).
+        assert "executor.$slurm.queueSize = 500" in output
+        assert "executor.$slurm.pollInterval = '5 min'" in output
+        assert "executor.$slurm.submitRateLimit = '20/1min'" in output
+        assert not re.search(r"^executor\.(pollInterval|submitRateLimit)", output, re.M)
         assert "--constraint=cpu --qos=${params.queue ?: 'shared'}" in output
         assert "toMega() + 512}M" in output
         assert "podman.runOptions = '--user 0:0 --group-add keep-groups'" in output
@@ -766,6 +2190,21 @@ def check_profile(profile: str, executor: str, runtime: str) -> None:
             if re.search(r"\b(curl|aria2c|wget|sra-fetch|prefetch)\b", body)
         }
         assert set(selector.group(1).split("|")) == online, (selector.group(1), online)
+    if profile == "nersc,node":
+        # The node's CPUs and memory, less a reserve, as the local executor's and the
+        # tasks' limits; no Slurm-wide poll interval or rate limit.
+        cpus = max(1, (os.process_cpu_count() or 1) - 4)
+        assert f"executor.$local.cpus = {cpus}\n" in output, output
+        assert f"process.resourceLimits.cpus = {cpus}\n" in output, output
+        assert "executor.$local.memory = " in output, output
+        assert "process.'withName:DOWNLOAD_URLS'.maxForks = 16" in output, output
+        assert "process.'withName:DOWNLOAD_SRA'.maxForks = 128" in output, output
+        assert "acquire-slot\\' download-urls 16" in output, output
+        assert "acquire-slot\\' download-sra 128" in output, output
+        assert "https://ftp.sra.ebi.ac.uk/=http://ftp.sra.ebi.ac.uk/" in output, output
+        assert "ftp://ftp.sra.ebi.ac.uk/" not in output, output
+        assert not re.search(r"^executor\.(pollInterval|submitRateLimit)", output, re.M)
+        assert "podman.runOptions = '--user 0:0 --group-add keep-groups'" in output
     if "test" in profile.split(","):
         # Every process, whatever it requests.
         assert "process.resourceLimits.cpus = 1\n" in output, output
@@ -799,14 +2238,20 @@ def main() -> None:
             functools.partial(check_default_profiles, folder / "defaults"),
             functools.partial(check_resource_summary, folder / "resources"),
             functools.partial(check_podman_shim, folder / "shim"),
+            functools.partial(check_acquire_slot, folder / "acquire-slot"),
         ]
         if not any(shutil.which(tool, path=BASE_PATH) for tool in ("sbatch", "apptainer")):
             jobs.extend(
                 [
                     functools.partial(check_default_references, folder / "references"),
                     functools.partial(check_pipeline_references, folder / "pipeline"),
+                    functools.partial(check_run_chunks, folder / "chunks"),
+                    functools.partial(check_chunk_workers, folder / "workers"),
                     functools.partial(check_submit_pipeline, folder / "submit"),
+                    functools.partial(check_submit_workers, folder / "submit-workers"),
                     functools.partial(check_submit_series, folder / "series"),
+                    functools.partial(check_series_status, folder / "series-status"),
+                    functools.partial(check_shared_ref_lock, folder / "ref-lock"),
                 ]
             )
         for profile, executor, runtime in [
@@ -821,13 +2266,95 @@ def main() -> None:
             # test comes after the others in nextflow.config, so its caps replace theirs.
             ("local,docker,test", "local", "docker"),
             ("nersc,test", "slurm", "podman"),
+            # node comes after the Slurm profiles, so its local executor replaces theirs.
+            ("nersc,node", "local", "podman"),
         ]:
             jobs.append(functools.partial(check_profile, profile, executor, runtime))
         in_parallel(jobs)
     print(
-        "PASS: default profile and references per host, pipeline and series submission, ten"
-        " parsed profiles, podman-hpc shim, resource summary"
+        "PASS: default profile and references per host, pipeline and series submission, whole-node"
+        " runs, chunks and work cleanup, eleven parsed profiles, podman-hpc shim, resource summary"
     )
+
+
+def check_acquire_slot(folder: Path) -> None:
+    """acquire-slot caps concurrent holders via flock and releases immediately on exit or kill."""
+    folder.mkdir()
+    script = ROOT / "workflows/bin/acquire-slot"
+    # Unset GENESIS_DOWNLOAD_LOCK_DIR is a no-op.
+    noop = subprocess.run(
+        ["bash", "-c", f"unset GENESIS_DOWNLOAD_LOCK_DIR; source '{script}' download-urls 1"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert noop.returncode == 0, noop.stderr
+
+    # 6 concurrent workers sharing 2 slots must never exceed 2 simultaneous holders.
+    lock_dir = folder / "locks"
+    events = folder / "events"
+    events.mkdir()
+    env = {
+        **os.environ,
+        "GENESIS_DOWNLOAD_LOCK_DIR": str(lock_dir),
+        "GENESIS_DOWNLOAD_LOCK_POLL": "0.05",
+    }
+    worker_cmd = (
+        f"source '{script}' pool 2; "
+        f'touch "{events}/$1.active"; '
+        f'active=("{events}"/*.active); '
+        f'printf "%d\\n" "${{#active[@]}}" > "{events}/$1.seen"; '
+        f"sleep 0.25; "
+        f'rm -f "{events}/$1.active"'
+    )
+    procs = [subprocess.Popen(["bash", "-c", worker_cmd, "_", str(i)], env=env) for i in range(6)]
+    for proc in procs:
+        assert proc.wait(timeout=30) == 0
+    seen = [int((events / f"{i}.seen").read_text().strip()) for i in range(6)]
+    assert max(seen) == 2, seen
+
+    # Killing a holder with SIGKILL releases its flock immediately so the next waiter proceeds.
+    # Use `exec sleep 30` so bash 3.2 (macOS /bin/bash) replaces itself instead of forking a child
+    # that would outlive SIGKILL and keep FD 9 open.
+    held_marker = folder / "held"
+    holder = subprocess.Popen(
+        [
+            "bash",
+            "-c",
+            f"source '{script}' killtest 1; touch '{held_marker}'; exec sleep 30",
+        ],
+        env=env,
+    )
+    deadline = time.monotonic() + 10
+    while not held_marker.exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    waiter = subprocess.Popen(
+        ["bash", "-c", f"source '{script}' killtest 1; echo acquired"],
+        env=env,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    time.sleep(0.15)
+    assert waiter.poll() is None, "waiter should block while holder is alive"
+    holder.kill()
+    holder.wait(timeout=5)
+    out, _ = waiter.communicate(timeout=10)
+    assert waiter.returncode == 0 and out.strip() == "acquired", (waiter.returncode, out)
+
+    # Without flock or python3 on PATH, acquire-slot warns and proceeds unlocked instead of hanging.
+    empty_path = folder / "empty-bin"
+    empty_path.mkdir()
+    no_tools = subprocess.run(
+        ["/bin/bash", "-c", f"PATH='{empty_path}'; source '{script}' notools 1; echo ok"],
+        env={**env, "PATH": str(empty_path)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert no_tools.returncode == 0 and no_tools.stdout.strip() == "ok", no_tools
+    assert "proceeding unlocked" in no_tools.stderr, no_tools
 
 
 if __name__ == "__main__":

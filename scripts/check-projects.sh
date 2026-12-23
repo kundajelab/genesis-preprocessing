@@ -77,12 +77,12 @@ if [[ ${CI:-} == true ]]; then
     format_options=(--check)
 fi
 uv run --frozen --project "$root/genesis_tools" ruff format ${format_options[@]+"${format_options[@]}"} \
-    --config "$root/genesis_tools/pyproject.toml" "$root/genesis_tools" "$root/tests"
+    --config "$root/genesis_tools/pyproject.toml" "$root/genesis_tools" "$root/tests" "$root/scripts"
 uv run --frozen --project "$root/genesis_tools" ruff check \
-    --config "$root/genesis_tools/pyproject.toml" "$root/genesis_tools" "$root/tests"
+    --config "$root/genesis_tools/pyproject.toml" "$root/genesis_tools" "$root/tests" "$root/scripts"
 uv run --frozen --project "$root/genesis_tools" ty check --project "$root/genesis_tools"
 uv run --frozen --project "$root/genesis_tools" ty check --project "$root/genesis_tools" \
-    --extra-search-path "$root/tests" "$root/tests"
+    --extra-search-path "$root/tests" "$root/tests" "$root/scripts"
 
 # The tests run Nextflow offline, so ensure the plugins nextflow.config pins are installed.
 plugins_dir=${NXF_PLUGINS_DIR:-${NXF_HOME:-$HOME/.nextflow}/plugins}
@@ -109,7 +109,7 @@ if ! $fast; then
 else
     tests+=(verify_download verify_nextflow_style verify_deployment)
 fi
-tests+=(verify_call_peaks verify_build_tags verify_multiqc verify_metro
+tests+=(verify_call_peaks verify_split_sheet verify_build_tags verify_multiqc verify_metro
     verify_readme)
 
 # Each test writes to its own log, printed in full if it fails.

@@ -11,11 +11,16 @@ pixi run submit-pipeline --workflow tss-seq /path/tss.tsv
 queued; the manager then submits each task as its own job. It takes its own options first
 (`--help` lists them), then passes everything else to `scripts/run-pipeline.sh` unchanged. The
 manager job runs from the current folder with 2 CPUs and 8 GB by default, and its log goes to
-`~/logs/genesis/` (`-L` to change). `-Q` chooses where the manager runs, not the tasks: the
+`~/logs/genesis/` (`-L` to change). `-Q` chooses where the manager runs, not the tasks (with
+`-N`, where the whole run is; see [Run on a whole node](#run-on-a-whole-node)): the
 `shared` QOS on Perlmutter (at most 48 hours; `-Q workflow` for NERSC's `workflow` QOS, up to 90
 days, once your project has access), the `normal` partition on Sherlock. Its walltime (`-T`) caps
-the whole run. Two minutes before it, Nextflow is told to stop and cancels its task jobs; submit
-again (the config makes resuming the default) to continue the run.
+the whole run. Two minutes before it, Nextflow is told to stop and cancels its task jobs; the
+job then submits itself again, to resume the run once it ends (`--resubmit N` allows up to N such
+resubmissions, 1 by default; `--resubmit 0`, none). Otherwise submit again (the config makes
+resuming the default) to continue the run. A sheet of more than 250 samples runs in chunks, with
+`-N` up to 10 at once, each on its own node; see [Chunks](#chunks). A run that succeeds deletes its `work/` folder, after summarizing its
+resources; see [Work folders](#work-folders).
 
 The scripts choose a profile for the host they run on, unless `-p` names one:
 
@@ -55,6 +60,115 @@ creates it if missing. Put each sheet's FASTAs and annotations there before a ru
 in `conf/sites/` show these settings; copy one outside the checkout and pass it with
 `-c /path/site.config`.
 
+## Run on a whole node
+
+`-N`/`--node` runs the pipeline in one job on a whole node: Nextflow runs every task on that node
+(the `node` profile, added to the run's), so none waits in the Slurm queue, where small tasks
+otherwise spend far longer than they run.
+
+```bash
+pixi run submit-pipeline -N --resubmit 3 --workflow rna-seq /path/rna.tsv
+pixi run submit-pipeline -N -Q preempt --workflow rna-seq /path/rna.tsv  # preemptible
+pixi run submit-pipeline -N --simultaneous-chunks 4 --workflow rna-seq /path/rna.tsv
+```
+
+A sheet split into [chunks](#chunks) runs as several jobs at once, each on a node of its own:
+see [Chunks on several nodes](#chunks-on-several-nodes).
+
+- **Queue.** With `-N`, `-Q` sets the QOS of the node the whole run is on (without `-N`, it sets
+  only the manager job's). On Perlmutter:
+  - `regular` (the default) runs until the run finishes or the walltime.
+  - `-Q preempt` runs preemptibly: the job is safe from preemption for its first 2 hours and is
+    charged less after that, but may then be preempted. A preempted job submits itself again
+    at once and resumes the run, however many times it is preempted; see **Walltime and
+    preemption** below.
+  - `-Q debug` gives at most 30 minutes, for trials.
+  - `shared` gives at most half a node and is refused.
+
+  On Sherlock or another Slurm cluster, `-Q` sets the node's partition. A whole node is charged
+  whether or not its CPUs are busy.
+- **Resources.** Tasks share the node's CPUs and memory, less 4 CPUs and 8% of the memory for
+  Nextflow, podman-hpc and files in `/tmp`, which is held in memory on Perlmutter's compute
+  nodes. Downloads from URLs run 16 at a time rather than 8.
+- **Walltime and preemption.** A whole-node job defaults to 12 hours (`-T` overrides it, up to
+  48 hours on Perlmutter `regular`; shorter walltimes backfill much faster). Five minutes before
+  the walltime,
+  Nextflow is told to stop and kills its tasks, and the job submits itself again to resume the
+  run once it ends, up to `--resubmit N` times (1 by default). A preempted job (`-Q preempt`)
+  gets a minute's notice: it submits itself again at once, however many times it is preempted,
+  and Nextflow stops its tasks. Either way the current chunk keeps its work folder, so the new
+  job resumes it. A worker job (see [Chunks on several nodes](#chunks-on-several-nodes)) that
+  finished a chunk resubmits itself at its walltime without using up `--resubmit`. A job that fails, or that you cancel, is not resubmitted. If a preempted run
+  finishes within its notice, the job cancels the resubmitted one.
+
+## Chunks
+
+`run-pipeline.sh`, and so `submit-pipeline`, runs a sheet of more than 250 samples in chunks of
+250, each a run of its own, `RUN_NAME/part-NNNN`, with its output in
+`PERSIST_DIR/RUN_NAME/part-NNNN/`. Each chunk deletes its work folder when it succeeds, so scratch
+holds only the work of the chunks running. That can be a lot: 2.6 TB for 157 Sorghum DAP-seq
+libraries (about 17 GB each, in `resources_*.tsv` as `scratch-gb`), and about 3 GB per RNA-seq
+sample. A DAP-seq sample stays in its control's chunk, and the rows of a `merge_group` in one
+chunk. Pass `--chunk-size N` (a `run-pipeline.sh` option, after `submit-pipeline`'s own) for
+another size, or `--chunk-size 0` to run the whole sheet as one run. A smaller sheet is one
+ordinary run. The chunks are kept in `WORKSPACE/RUN_NAME/chunks/`, where each chunk that succeeds
+is marked `part-NNNN.done`. Before computing chunks, any sample or `merge_group` that already has
+completed outputs under `PUBLISH_BASE/output/` or `PUBLISH_BASE/part-*/output/` is skipped (except
+DAP-seq controls still referenced by an uncompleted treatment), so rows added to a sheet run in new
+chunks without rerunning finished samples even after work folders have been deleted. Running it
+again skips the chunks done and resumes the rest.
+
+Without `-N`, or with `--simultaneous-chunks 1`, the chunks run one after another in one job, and
+the first that fails stops the run.
+
+### Chunks on several nodes
+
+With `-N`, `submit-pipeline` splits the sheet on the login node and submits a worker job per
+chunk, up to `--simultaneous-chunks` (10 by default), each on a whole node: worker K is the job
+`NAME-wKK`, its Slurm comment too, with its own log. Each worker claims a chunk, runs it, and
+claims the next, until none is left:
+
+- **References first.** The first worker to start builds, or checks, every reference index the
+  sheet needs, as the run `RUN_NAME/references` (the workflows' `--references_only`), while the
+  others wait for it, so that no two build the same index. If its job stops running first, a
+  waiting worker takes over. A failed references run stops every worker.
+- **Order of claims.** A worker first resumes a chunk it claimed before (stopped by its walltime
+  or preemption), then a chunk whose worker's job is not running (e.g. waiting in the queue
+  after preemption), then the next chunk no worker has claimed.
+- **Failures.** A chunk that fails is marked `part-NNNN.failed` and stops only its worker; the
+  others carry on.
+- **Scratch.** A worker claims no new chunk while scratch is at least 80% of your quota full
+  (`run-pipeline.sh --scratch-limit`; `lfs quota`, space or inodes). It checks every 5 minutes for
+  up to 20 minutes (adopting orphaned chunks meanwhile), then gives up its node and submits itself
+  again (up to 3 times without progress; finishing a chunk resets the cap). The check is made when
+  claiming: chunks already running keep growing, so leave headroom (see the sizes above), e.g.
+  fewer simultaneous chunks, or smaller ones, for DAP-seq.
+- **Downloads.** Per-node `DOWNLOAD_URLS` and `DOWNLOAD_SRA` concurrency is scaled down by the
+  number of simultaneous workers (`GENESIS_SIMULTANEOUS_CHUNKS`), so external servers are not
+  overwhelmed.
+- **Preemption** and the walltime resubmit each worker as for one job (see
+  [Run on a whole node](#run-on-a-whole-node)); Slurm's own requeue is not used, since Perlmutter
+  holds a job requeued more than 5 times.
+
+See how far the run has got, and which workers are queued or running:
+
+```bash
+pixi run run-status $SCRATCH/workspace/RUN_NAME   # or the chunks folder submit-pipeline printed
+```
+
+To recover, submit the same command again: it submits the workers with no job queued or running
+and retries the chunks (and references run) that failed. Do not run `run-pipeline.sh` on the same
+run meanwhile.
+
+## Work folders
+
+A run that succeeds is summarized in `resources_TIMESTAMP.tsv` beside its trace files, then its
+`work/` folder is deleted, to keep scratch clean. Resuming that run later reruns every task, as
+the cache refers to deleted work. Pass `--no-clean-work` to keep the folder, e.g. to inspect
+intermediates. A run that fails or is stopped keeps its work folder, so that `-resume` continues
+it; delete it yourself if you abandon the run. A work folder named with Nextflow's `-w` is never
+deleted.
+
 ## Queue runs one at a time
 
 To run many sheets without running them all at once, list them in a tab-separated file, one
@@ -68,7 +182,16 @@ pixi run submit-series series.tsv -T 1-00:00:00 -P /path/runs
 
 `scripts/submit-series.sh` checks the whole file, then submits each run with
 `submit-pipeline --serial GROUP` (the group defaults to the file's basename; `-S` sets it), passing
-any arguments after the file to every run. The manager jobs share the Slurm name
+any arguments after the file to every run. It also records the series and its workspace, output and
+log folders in `LOG_DIR/series-GROUP.tsv`, so you can watch the whole series in one screen — chunks,
+completed/total samples, Slurm jobs, live worker log progress, scratch quota, and failure summaries:
+
+```bash
+pixi run series-status series --watch           # by serial group (uses LOG_DIR/series-GROUP.tsv)
+pixi run series-status series.tsv --watch 30    # or directly from a series TSV
+```
+
+The manager jobs share the Slurm name
 `genesis-serial-GROUP` and Slurm's `singleton` dependency, so only one runs at a time: when it ends,
 whether it succeeded, failed, ran out of walltime or was cancelled, the next one queued becomes
 eligible and waits in the queue like any other job. Runs start in priority order, which on
@@ -81,8 +204,16 @@ squeue --me -n genesis-serial-series -o '%i %k %T %r'   # the waiting runs show 
 ```
 
 Add runs to a group at any time, with another series or `submit-pipeline -S GROUP`; cancel a waiting
-one with `scancel`. A run stopped by its walltime is not resubmitted: submit it again, with
-`-resume`, to continue it at the end of the line.
+one with `scancel`. A run stopped by its walltime resubmits itself into the group (see
+`--resubmit`), so it continues at the end of the line; otherwise submit it again.
+
+With `-N`, the group shares a pool of `--simultaneous-chunks` whole-node lanes (10 by default),
+named `genesis-serial-GROUP-w01` through `genesis-serial-GROUP-wKK`, each using Slurm's `singleton`
+dependency. Both multi-chunk workers and single-chunk runs are assigned to the least-loaded lanes,
+so up to `--simultaneous-chunks` nodes stay busy across the series rather than piling single-chunk
+runs onto lane 1. Concurrent whole-node runs in the group serialize reference index checks/builds
+through a shared lock in `REFERENCES` and share one download-concurrency pool. Pass
+`--simultaneous-chunks 1` to run strictly one whole node at a time.
 
 ## Perlmutter (NERSC)
 

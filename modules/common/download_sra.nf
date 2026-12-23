@@ -14,7 +14,7 @@ include { readUrls ; sraRun ; sraTime } from './download_support'
 // (fastq-dump, pigz, a full disk) stops the task.
 process DOWNLOAD_SRA {
     // AWS's copy takes many connections; NCBI's locator is asked once per run.
-    maxForks 64
+    maxForks 128
     // fastq-dump slices and their pigz use them all.
     cpus 8
     // Each fastq-dump slice takes about 100-200 MB; fasterq-dump, on aligned runs, 2.3-3.7 GB.
@@ -35,8 +35,13 @@ process DOWNLOAD_SRA {
     script:
     def id = meta.id
     def run = sraRun(meta)
-    def mates = readUrls(meta).size()
-    def outputs = (1..mates).collect { mate -> "${mate}=${id}.read${mate}.fastq.gz" }.join(' ')
+    // A single-end sample pointing at ENA's RUN_1.fastq.gz wants mate 1 of a paired-end run
+    // (complete pairs only, matching ENA's _1.fastq.gz); discard mate 2 via "2=-" in sra-split.
+    def singleMateOfPair = meta.layout == 'SE' && meta.read1_url.endsWith("/${run}/${run}_1.fastq.gz")
+    def expectedMates = singleMateOfPair ? 2 : readUrls(meta).size()
+    def outputs = singleMateOfPair
+        ? "1=${id}.read1.fastq.gz 2=-"
+        : (1..expectedMates).collect { mate -> "${mate}=${id}.read${mate}.fastq.gz" }.join(' ')
     """
     set -o pipefail
     # sra-tools keeps its settings outside the home folder.
@@ -56,7 +61,10 @@ process DOWNLOAD_SRA {
         # compressed FASTQs, except for aligned runs.
         sra-split --skip-technical --complete '${run}.sra' ${task.cpus} 1 ${outputs} > counts.tsv ||
             status=\$?
-        if (( status != 0 )); then
+        if (( status == 2 )); then
+            SRA_REASON="NCBI's reference server failed while converting its aligned .sra file"
+            return 2
+        elif (( status != 0 )); then
             echo "${run}: sra-split failed" >&2
             return 1
         fi
@@ -64,11 +72,11 @@ process DOWNLOAD_SRA {
         cat counts.tsv >&2
         # The reads ENA serves for this layout, read 1 or reads 1 and 2, and no others, with at
         # least one complete spot.
-        awk -F '\\t' -v mates=${mates} '
+        awk -F '\\t' -v mates=${expectedMates} '
             \$1 == "spots" || \$1 == "complete" {count[\$1] = \$2; next}
             {n++; if (\$1 > mates) bad = 1}
             END {exit !(count["complete"] > 0 && n == mates && !bad)}' counts.tsv || {
-            echo "${run}: reads per spot are not this ${meta.layout} sample's ${mates}" >&2
+            echo "${run}: reads per spot are not this ${meta.layout} sample's ${expectedMates}" >&2
             SRA_REASON="its .sra file is not of the sample's layout"
             return 2
         }

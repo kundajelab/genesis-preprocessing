@@ -69,10 +69,22 @@ FAKE_FASTERQ_DUMP = """#!{python}
 import json, sys
 from pathlib import Path
 args = sys.argv[1:]
-with open("fasterq-dump.args", "a") as log:
+log_path = Path("fasterq-dump.args")
+with log_path.open("a") as log:
     log.write(json.dumps(args) + "\\n")
+attempt = len(log_path.read_text().splitlines())
 option = lambda name: args[args.index(name) + 1]
 run = json.loads(Path(args[-1]).read_text())
+if attempt <= run.get("vfs_fail_tries", 0):
+    print(
+        "2026-12-21T15:43:53 fasterq-dump.3.4.1 err: error unexpected while resolving query "
+        "within virtual file system module - The server encountered an error while executing a "
+        "command ( 500 )\\n"
+        "2026-12-21T15:43:53 fasterq-dump.3.4.1 warn: can't open NC_003074.8 as a RefSeq\\n"
+        "fasterq-dump quit with error code 3",
+        file=sys.stderr,
+    )
+    sys.exit(3)
 accession, mates = run["run"], run["mates"]
 with open(option("-o"), "w") as output:
     for spot in range(1, len(mates[0]) + 1):
@@ -175,11 +187,20 @@ def add_sra_run(
     md5: str = "",
     crash: bool = False,
     aligned: bool = False,
+    vfs_fail_tries: int = 0,
     locator: bool = True,
 ) -> None:
     """Serve a stand-in .sra file for run, and, unless locator is false, the locator's answer for
     it, with md5 if given."""
-    contents = json.dumps({"run": run, "mates": mates, "crash": crash, "aligned": aligned}).encode()
+    contents = json.dumps(
+        {
+            "run": run,
+            "mates": mates,
+            "crash": crash,
+            "aligned": aligned,
+            "vfs_fail_tries": vfs_fail_tries,
+        }
+    ).encode()
     link = f"{base}/sra/{run}/{run}"
     publish(root, base, link, contents)
     located = {
@@ -273,6 +294,7 @@ def run_harness(
         "NXF_DISABLE_CHECK_LATEST": "true",
         # sra-fetch's fallback when the locator fails: the stand-in bucket, as add_sra_run serves.
         "SRA_DIRECT_URL": f"{base}/sra/",
+        "SRA_SPLIT_RETRY_DELAY": "0",
     }
     print(f"Running DOWNLOAD harness in {folder}", flush=True)
     result = run_logged(
@@ -387,13 +409,44 @@ def check_downloads(work: Path, tools: Path, root: Path, base: str) -> None:
         expected[sample_id] = complete_fastqs(run, mates)
         lines[sample_id] = 8 if missing else 12
         samples.append(sample(sample_id, layout, ena_urls(base, run, layout)))
+    # A paired-end run NCBI loaded with mate 1 in spots 1..N and mate 2 in spots (N+1)..(2*N):
+    # sra-split verifies the split-half layout and renumbers mate 2 QNAMEs to match mate 1.
+    split_r1 = [[str(i + 1), seq, qual] for i, (_n, seq, qual) in enumerate(reads("split_r1"))]
+    split_r2 = [[str(i + 4), seq, qual] for i, (_n, seq, qual) in enumerate(reads("split_r2"))]
+    empty = [["", "", ""] for _ in range(3)]
+    add_sra_run(root, base, "ERR0000012", [split_r1 + empty, empty + split_r2])
+    expected_split_r2 = [[str(i + 1), seq, qual] for i, (_n, seq, qual) in enumerate(split_r2)]
+    expected["split_half_sra"] = complete_fastqs("ERR0000012", [split_r1, expected_split_r2])
+    lines["split_half_sra"] = 12
+    samples.append(sample("split_half_sra", "PE", ena_urls(base, "ERR0000012", "PE")))
+    # An aligned run whose first two fasterq-dump attempts hit NCBI VFS 500s succeeds on try 3.
+    retry_mates = [reads("vfs_r1"), reads("vfs_r2")]
+    add_sra_run(root, base, "SRR0000014", retry_mates, aligned=True, vfs_fail_tries=2)
+    expected["aligned_vfs_retry_sra"] = complete_fastqs("SRR0000014", retry_mates)
+    lines["aligned_vfs_retry_sra"] = 12
+    samples.append(sample("aligned_vfs_retry_sra", "PE", ena_urls(base, "SRR0000014", "PE")))
+    # A single-end sample pointing at ENA's RUN_1.fastq.gz (mate 1 of a paired-end run): converts
+    # via DOWNLOAD_SRA, keeping only complete pairs' read 1 and discarding mate 2 via "2=-".
+    se_mate1_mates = [reads("sem1_r1"), reads("sem1_r2")]
+    se_mate1_mates[1][2][1:] = ["", ""]
+    add_sra_run(root, base, "SRR0000016", se_mate1_mates)
+    expected["se_mate1_sra"] = [complete_fastqs("SRR0000016", se_mate1_mates)[0]]
+    lines["se_mate1_sra"] = 8
+    samples.append(sample("se_mate1_sra", "SE", [ena_urls(base, "SRR0000016", "PE")[0]]))
     # Fetched from their URLs, each with the reason recorded: a corrupt .sra, a run the locator
-    # does not know, a run of the other layout, and a locator that fails (HTTP 404) for a run the
-    # bucket does not have either.
+    # does not know, a run of the other layout, an interleaved split-spot run that violates the
+    # half-and-half layout, an aligned run whose NCBI VFS server fails all 3 tries, and a locator
+    # that fails (HTTP 404) for a run the bucket lacks too.
     fallbacks = {
         "bad_md5": ("SRR0000003", "PE", "the .sra file's MD5 differs from NCBI's"),
         "unknown": ("SRR0000004", "SE", "NCBI's locator lists no .sra file"),
         "wrong_layout": ("SRR0000005", "PE", "its .sra file is not of the sample's layout"),
+        "interleaved_split": ("ERR0000013", "PE", "its .sra file is not of the sample's layout"),
+        "aligned_vfs_fallback": (
+            "SRR0000015",
+            "PE",
+            "NCBI's reference server failed while converting its aligned .sra file",
+        ),
         "no_locator": ("SRR0000007", "SE", "NCBI's locator failed"),
     }
     for sample_id, (run, layout, _reason) in fallbacks.items():
@@ -405,6 +458,18 @@ def check_downloads(work: Path, tools: Path, root: Path, base: str) -> None:
             )
         elif sample_id == "wrong_layout":
             add_sra_run(root, base, run, [reads("single")])
+        elif sample_id == "interleaved_split":
+            # 4 spots: R1, R2, R1, R2 (not 1..2=R1 and 3..4=R2) -> must NOT be paired blindly.
+            r1 = reads("il1")[:2]
+            r2 = reads("il2")[:2]
+            blank = ["", "", ""]
+            add_sra_run(
+                root, base, run, [[r1[0], blank, r1[1], blank], [blank, r2[0], blank, r2[1]]]
+            )
+        elif sample_id == "aligned_vfs_fallback":
+            add_sra_run(
+                root, base, run, [reads("vf1"), reads("vf2")], aligned=True, vfs_fail_tries=3
+            )
         urls = ena_urls(base, run, layout)
         expected[sample_id] = []
         for mate, url in enumerate(urls, 1):
@@ -492,6 +557,20 @@ def check_downloads(work: Path, tools: Path, root: Path, base: str) -> None:
     for sample_id, run in (("singleton_sra", "SRR0000010"), ("aligned_sra", "SRR0000009")):
         errors = (task["DOWNLOAD_SRA", sample_id] / ".command.err").read_text()
         assert f"{run}: dropped 1 of 3 spots, missing a read" in errors, (sample_id, errors)
+    split_errors = (task["DOWNLOAD_SRA", "split_half_sra"] / ".command.err").read_text()
+    assert "sra-split: paired 3 split-spot mates in ERR0000012.sra" in split_errors, split_errors
+    retry_calls = (
+        (task["DOWNLOAD_SRA", "aligned_vfs_retry_sra"] / "fasterq-dump.args")
+        .read_text()
+        .splitlines()
+    )
+    assert len(retry_calls) == 3, retry_calls
+    fallback_calls = (
+        (task["DOWNLOAD_SRA", "aligned_vfs_fallback"] / "fasterq-dump.args")
+        .read_text()
+        .splitlines()
+    )
+    assert len(fallback_calls) == 3, fallback_calls
     # An aligned run: one fasterq-dump, with technical reads skipped (its default), ENA's read
     # names, and the task's CPUs; no fastq-dump, and no uncompressed FASTQ left.
     aligned_task = task["DOWNLOAD_SRA", "aligned_sra"]

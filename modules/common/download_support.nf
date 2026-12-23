@@ -78,8 +78,8 @@ def fragmentsTime(meta, attempt) {
 }
 
 // The SRA run whose reads a sample's URLs are, when they are ENA's FASTQs of one whole run:
-// .../RUN/RUN.fastq.gz for single-end, .../RUN/RUN_1.fastq.gz and .../RUN/RUN_2.fastq.gz for
-// paired-end. Otherwise null, and the sample is fetched from its URLs as given.
+// .../RUN/RUN.fastq.gz or .../RUN/RUN_1.fastq.gz for single-end, .../RUN/RUN_1.fastq.gz and
+// .../RUN/RUN_2.fastq.gz for paired-end. Otherwise null, and the sample is fetched from its URLs.
 def sraRun(meta) {
     def first = meta.read1_url =~ /\/([SED]RR[0-9]+)\/([SED]RR[0-9]+)(_1)?\.fastq\.gz$/
     if (!first.find() || first.group(1) != first.group(2)) {
@@ -90,7 +90,7 @@ def sraRun(meta) {
         def second = meta.read2_url.endsWith("/${run}/${run}_2.fastq.gz")
         return first.group(3) && second ? run : null
     }
-    return first.group(3) ? null : run
+    return run
 }
 
 // The size in bytes of an SRA run's .sra file, as NCBI's locator (params.sra_locate_url) lists it,
